@@ -1,8 +1,8 @@
 import { ENTER_RULES, INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
 
-const DATE_VERSION_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
 
 const str = (description) => ({ type: 'string', description });
 const int = (description, extra = {}) => ({ type: 'integer', description, ...extra });
@@ -306,10 +306,9 @@ export function handleMcpMessage(store, message) {
 
   if (method === 'initialize') {
     const requested = params?.protocolVersion;
-    const protocolVersion =
-      typeof requested === 'string' && DATE_VERSION_RE.test(requested)
-        ? requested
-        : DEFAULT_PROTOCOL_VERSION;
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+      ? requested
+      : DEFAULT_PROTOCOL_VERSION;
     return ok({
       protocolVersion,
       capabilities: { tools: {} },

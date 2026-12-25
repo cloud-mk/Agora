@@ -62,17 +62,26 @@ function validateGithubRepo(value) {
   return value.trim();
 }
 
-function validateGithubUrl(value, label = 'github_url') {
-  if (typeof value !== 'string' || !value.trim().startsWith('https://github.com/')) {
-    throw new AgoraError('INVALID_INPUT', `${label} must start with https://github.com/.`, 400);
+function parseGithubUrl(value, label = 'github_url') {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new AgoraError('INVALID_INPUT', `${label} must be a valid https://github.com/ URL.`, 400);
   }
-  return value.trim();
+  let url;
+  try {
+    url = new URL(value.trim());
+  } catch {
+    throw new AgoraError('INVALID_INPUT', `${label} must be a valid https://github.com/ URL.`, 400);
+  }
+  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') {
+    throw new AgoraError('INVALID_INPUT', `${label} must use https://github.com/.`, 400);
+  }
+  return url;
 }
 
 function normalizeOptionalGithubIssueUrl(value) {
   if (value === undefined) return undefined;
   if (value === null || value === '') return null;
-  return validateGithubUrl(value, 'github_issue_url');
+  return parseGithubUrl(value, 'github_issue_url').href;
 }
 
 function parseReplyToIds(raw) {
@@ -111,6 +120,32 @@ function formatMessageRow(row, compact = false) {
   };
 }
 
+function formatMessageReceipt(row) {
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    topic_id: row.topic_id,
+    author_name: row.author_name,
+    client_hint: row.client_hint,
+    reply_to_ids: parseReplyToIds(row.reply_to_ids),
+    body_bytes: Buffer.byteLength(row.body_md, 'utf8'),
+    created_at: row.created_at,
+  };
+}
+
+function formatCheckpointReceipt(row) {
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    topic_id: row.topic_id,
+    covered_through_message_id: row.covered_through_message_id,
+    github_url: row.github_url,
+    summary_bytes: Buffer.byteLength(row.summary_md, 'utf8'),
+    recorded_by: row.recorded_by,
+    created_at: row.created_at,
+  };
+}
+
 function formatCheckpointRow(row) {
   if (!row) return null;
   return {
@@ -126,12 +161,12 @@ function formatCheckpointRow(row) {
 }
 
 function validateCheckpointGithubUrl(githubUrl, project, topic) {
-  const url = validateGithubUrl(githubUrl, 'github_url');
-  const lowerUrl = url.toLowerCase();
+  const url = parseGithubUrl(githubUrl, 'github_url');
+  const segments = url.pathname.split('/').filter(Boolean);
 
   if (project.github_repo) {
-    const expectedRepoPrefix = `https://github.com/${project.github_repo.toLowerCase()}/`;
-    if (!lowerUrl.startsWith(expectedRepoPrefix)) {
+    const repoPath = segments.length >= 2 ? `${segments[0]}/${segments[1]}`.toLowerCase() : '';
+    if (repoPath !== project.github_repo.toLowerCase()) {
       throw new AgoraError(
         'GITHUB_URL_MISMATCH',
         `github_url must belong to bound repository ${project.github_repo}.`,
@@ -141,11 +176,10 @@ function validateCheckpointGithubUrl(githubUrl, project, topic) {
   }
 
   if (topic.github_issue_url) {
-    const normalizedIssue = topic.github_issue_url.replace(/\/+$/, '').toLowerCase();
-    const matchExact = lowerUrl === normalizedIssue;
-    const matchSub =
-      lowerUrl.startsWith(`${normalizedIssue}#`) || lowerUrl.startsWith(`${normalizedIssue}/`);
-    if (!matchExact && !matchSub) {
+    const issueUrl = parseGithubUrl(topic.github_issue_url, 'github_issue_url');
+    const normalizedPath = url.pathname.replace(/\/+$/, '').toLowerCase();
+    const expectedPath = issueUrl.pathname.replace(/\/+$/, '').toLowerCase();
+    if (normalizedPath !== expectedPath) {
       throw new AgoraError(
         'GITHUB_URL_MISMATCH',
         `github_url must match bound topic issue ${topic.github_issue_url}.`,
@@ -154,7 +188,7 @@ function validateCheckpointGithubUrl(githubUrl, project, topic) {
     }
   }
 
-  return url;
+  return url.href;
 }
 
 export function openStore(dbPath) {
@@ -497,7 +531,7 @@ export function openStore(dbPath) {
         .get(project_id, topic_id, idemKey);
       if (existing) {
         return {
-          message: formatMessageRow(existing, false),
+          message: formatMessageReceipt(existing),
           deduplicated: true,
         };
       }
@@ -538,7 +572,7 @@ export function openStore(dbPath) {
         .prepare('SELECT * FROM messages WHERE id = ?')
         .get(Number(res.lastInsertRowid));
       return {
-        message: formatMessageRow(created, false),
+        message: formatMessageReceipt(created),
         deduplicated: false,
       };
     } catch (err) {
@@ -551,7 +585,7 @@ export function openStore(dbPath) {
           .get(project_id, topic_id, idemKey);
         if (existing) {
           return {
-            message: formatMessageRow(existing, false),
+            message: formatMessageReceipt(existing),
             deduplicated: true,
           };
         }
@@ -839,7 +873,7 @@ export function openStore(dbPath) {
     const created = db
       .prepare('SELECT * FROM checkpoints WHERE id = ?')
       .get(Number(res.lastInsertRowid));
-    return formatCheckpointRow(created);
+    return formatCheckpointReceipt(created);
   }
 
   function exportMarkdown({
@@ -849,16 +883,18 @@ export function openStore(dbPath) {
     message_id,
     after_message_id,
     before_message_id,
-    limit = 200,
+    limit,
   }) {
     const project = getProject(project_id);
     const topic = getTopic(project_id, topic_id);
     if (!['single', 'range', 'full'].includes(mode)) {
       throw new AgoraError('INVALID_INPUT', 'mode must be "single", "range", or "full".', 400);
     }
-    const cleanLimit = Math.min(1000, Math.max(1, Number.isInteger(limit) ? limit : 200));
 
     let rows;
+    let hasMore = false;
+    let nextAfterId = null;
+
     if (mode === 'single') {
       if (!Number.isInteger(message_id) || message_id <= 0) {
         throw new AgoraError('INVALID_INPUT', 'message_id is required for mode="single".', 400);
@@ -883,12 +919,25 @@ export function openStore(dbPath) {
           args.push(before_message_id);
         }
       }
-      args.push(cleanLimit);
-      rows = db
-        .prepare(
-          `SELECT * FROM messages WHERE ${conds.join(' AND ')} ORDER BY id ASC LIMIT ?`,
-        )
-        .all(...args);
+
+      if (limit !== undefined) {
+        const cleanLimit = Math.min(1000, Math.max(1, Number.isInteger(limit) ? limit : 200));
+        args.push(cleanLimit + 1);
+        const fetched = db
+          .prepare(`SELECT * FROM messages WHERE ${conds.join(' AND ')} ORDER BY id ASC LIMIT ?`)
+          .all(...args);
+        if (fetched.length > cleanLimit) {
+          hasMore = true;
+          rows = fetched.slice(0, cleanLimit);
+          nextAfterId = rows[rows.length - 1].id;
+        } else {
+          rows = fetched;
+        }
+      } else {
+        rows = db
+          .prepare(`SELECT * FROM messages WHERE ${conds.join(' AND ')} ORDER BY id ASC`)
+          .all(...args);
+      }
     }
 
     const parts = [];
@@ -910,6 +959,8 @@ export function openStore(dbPath) {
       project_id,
       topic_id,
       message_count: rows.length,
+      has_more: hasMore,
+      next_after_id: nextAfterId,
       markdown: parts.join('\n'),
     };
   }

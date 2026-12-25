@@ -89,12 +89,16 @@ test('auth, healthz, token rotation, and HTTP DELETE block', async () => {
   assert.equal(notif.status, 202);
 });
 
-test('MCP initialize, concise instructions, and tool list', async () => {
-  const init = await mcpCall('initialize', { protocolVersion: '2026-01-01' }, 10);
-  assert.equal(init.status, 200);
-  assert.equal(init.json.result.protocolVersion, '2026-01-01');
-  assert.equal(init.json.result.instructions, INITIALIZE_INSTRUCTIONS);
+test('MCP initialize, version negotiation, concise instructions, and tool list', async () => {
+  const initSupported = await mcpCall('initialize', { protocolVersion: '2025-06-18' }, 10);
+  assert.equal(initSupported.status, 200);
+  assert.equal(initSupported.json.result.protocolVersion, '2025-06-18');
+  assert.equal(initSupported.json.result.instructions, INITIALIZE_INSTRUCTIONS);
   assert.ok(INITIALIZE_INSTRUCTIONS.length < 450, 'instructions should stay ultra-concise');
+
+  const initUnsupported = await mcpCall('initialize', { protocolVersion: '2099-99-99' }, 12);
+  assert.equal(initUnsupported.status, 200);
+  assert.equal(initUnsupported.json.result.protocolVersion, '2025-11-25');
 
   const list = await mcpCall('tools/list', {}, 11);
   assert.equal(list.status, 200);
@@ -157,7 +161,15 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
   });
   const msg1 = post1.json.result.structuredContent.message;
   assert.equal(post1.json.result.structuredContent.deduplicated, false);
-  assert.equal(msg1.body_md, md);
+  assert.equal(msg1.body_md, undefined, 'write receipt must omit body_md');
+  assert.equal(msg1.body_bytes, Buffer.byteLength(md, 'utf8'));
+
+  // Full lossless body retrieved via agora_read_message
+  const read1 = await mcpCall('tools/call', {
+    name: 'agora_read_message',
+    arguments: { project_id: 'alpha', topic_id: 'v1', message_ids: [msg1.id] },
+  });
+  assert.equal(read1.json.result.structuredContent.messages[0].body_md, md);
 
   const post1Dup = await mcpCall('tools/call', {
     name: 'agora_post',
@@ -241,7 +253,21 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
     /GITHUB_URL_MISMATCH|bound topic issue/,
   );
 
-  // Valid checkpoint at m2
+  // Path traversal attempt must be rejected via URL normalization
+  assert.throws(
+    () =>
+      store.recordCheckpoint({
+        project_id: 'beta',
+        topic_id: 'v1',
+        covered_through_message_id: m2.id,
+        github_url: 'https://github.com/owner/beta/issues/42/../../99',
+        summary_md: 'Summary',
+        recorded_by: 'A',
+      }),
+    /GITHUB_URL_MISMATCH|bound topic issue/,
+  );
+
+  // Valid checkpoint at m2 (compact receipt omits summary_md)
   const cp1 = store.recordCheckpoint({
     project_id: 'beta',
     topic_id: 'v1',
@@ -251,6 +277,8 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
     recorded_by: 'A',
   });
   assert.equal(cp1.covered_through_message_id, m2.id);
+  assert.equal(cp1.summary_md, undefined, 'checkpoint receipt must omit summary_md');
+  assert.equal(cp1.summary_bytes, Buffer.byteLength('Cumulative summary v1', 'utf8'));
 
   // Correction checkpoint at same ID (>= allowed)
   const cp2 = store.recordCheckpoint({
@@ -382,4 +410,31 @@ test('backup and restore round-trip with integrity and safe overwrite', () => {
   } finally {
     restoredStore.close();
   }
+});
+
+test('exportMarkdown full exports all >200 messages without silent truncation', async () => {
+  store.createProject({ id: 'bulk', name: 'Bulk' });
+  store.createTopic({ project_id: 'bulk', id: 't1', title: 'Many messages' });
+  for (let i = 1; i <= 205; i++) {
+    store.postMessage({
+      project_id: 'bulk',
+      topic_id: 't1',
+      author_name: 'A',
+      body_md: `msg-${i}`,
+    });
+  }
+
+  const full = store.exportMarkdown({ project_id: 'bulk', topic_id: 't1', mode: 'full' });
+  assert.equal(full.message_count, 205);
+  assert.equal(full.has_more, false);
+  assert.equal(full.next_after_id, null);
+  assert.ok(full.markdown.includes('msg-205'));
+
+  const limitedRes = await fetch(
+    `${baseUrl}/api/v1/projects/bulk/topics/t1/export.md?mode=full&limit=50`,
+    { headers: { Authorization: `Bearer ${TOKEN_A}` } },
+  );
+  assert.equal(limitedRes.status, 200);
+  assert.equal(limitedRes.headers.get('x-agora-has-more'), 'true');
+  assert.ok(Number(limitedRes.headers.get('x-agora-next-after-id')) > 0);
 });

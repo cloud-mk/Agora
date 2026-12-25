@@ -282,7 +282,17 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           before_message_id: parseIntParam(url.searchParams.get('before_message_id'), 'before_message_id'),
           limit: parseIntParam(url.searchParams.get('limit'), 'limit'),
         });
-        return sendText(res, 200, result.markdown, 'text/markdown; charset=utf-8');
+        const headers = {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Cache-Control': 'no-store',
+        };
+        if (result.has_more) {
+          headers['X-Agora-Has-More'] = 'true';
+          headers['X-Agora-Next-After-Id'] = String(result.next_after_id);
+        }
+        res.writeHead(200, headers);
+        res.end(result.markdown);
+        return;
       }
 
       return sendJson(res, 404, { error: 'NOT_FOUND', message: 'Route not found.' });
