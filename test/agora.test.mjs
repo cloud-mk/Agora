@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { after, before, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
+import { createAgoraServer } from '../src/http.mjs';
+import { INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE } from '../src/protocol.mjs';
+import { openStore } from '../src/store.mjs';
+
+let workDir;
+let dbPath;
+let store;
+let server;
+let baseUrl;
+const TOKEN_A = 'a'.repeat(64);
+const TOKEN_B = 'b'.repeat(64);
+
+async function mcpCall(method, params, id = 1, token = TOKEN_A) {
+  const res = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+  });
+  return { status: res.status, json: res.status === 202 ? null : await res.json() };
+}
+
+before(async () => {
+  workDir = mkdtempSync(join(tmpdir(), 'agora-test-'));
+  dbPath = join(workDir, 'data', 'agora.sqlite');
+  store = openStore(dbPath);
+  server = createAgoraServer(store, { tokens: [TOKEN_A, TOKEN_B] });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+});
+
+after(async () => {
+  if (server) await new Promise((resolve) => server.close(resolve));
+  if (store) store.close();
+  if (workDir && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
+});
+
+test('auth, healthz, token rotation, and HTTP DELETE block', async () => {
+  const health = await fetch(`${baseUrl}/healthz`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true, service: 'agora' });
+
+  const unauth = await fetch(`${baseUrl}/api/v1/projects`);
+  assert.equal(unauth.status, 401);
+
+  const authB = await fetch(`${baseUrl}/api/v1/projects`, {
+    headers: { Authorization: `Bearer ${TOKEN_B}` },
+  });
+  assert.equal(authB.status, 200);
+
+  const delApi = await fetch(`${baseUrl}/api/v1/projects/alpha`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${TOKEN_A}` },
+  });
+  assert.equal(delApi.status, 405);
+
+  const getMcp = await fetch(`${baseUrl}/mcp`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${TOKEN_A}` },
+  });
+  assert.equal(getMcp.status, 405);
+
+  const delMcp = await fetch(`${baseUrl}/mcp`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${TOKEN_A}` },
+  });
+  assert.equal(delMcp.status, 204);
+
+  const notif = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${TOKEN_A}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  });
+  assert.equal(notif.status, 202);
+});
+
+test('MCP initialize, concise instructions, and tool list', async () => {
+  const init = await mcpCall('initialize', { protocolVersion: '2026-01-01' }, 10);
+  assert.equal(init.status, 200);
+  assert.equal(init.json.result.protocolVersion, '2026-01-01');
+  assert.equal(init.json.result.instructions, INITIALIZE_INSTRUCTIONS);
+  assert.ok(INITIALIZE_INSTRUCTIONS.length < 450, 'instructions should stay ultra-concise');
+
+  const list = await mcpCall('tools/list', {}, 11);
+  assert.equal(list.status, 200);
+  const names = list.json.result.tools.map((t) => t.name);
+  assert.ok(names.includes('agora_enter'));
+  assert.ok(names.includes('agora_catch_up'));
+  assert.ok(names.includes('agora_record_checkpoint'));
+});
+
+test('multi-project composite PK isolation, greenfield flow, and idempotency', async () => {
+  // Greenfield project with no github_repo
+  const p1 = await mcpCall('tools/call', {
+    name: 'agora_create_project',
+    arguments: { id: 'alpha', name: 'Alpha', description: 'LONG BACKGROUND TEXT SHOULD NOT APPEAR IN ENTER' },
+  });
+  assert.equal(p1.json.result.isError, undefined);
+
+  const p2 = await mcpCall('tools/call', {
+    name: 'agora_create_project',
+    arguments: { id: 'beta', name: 'Beta', github_repo: 'owner/beta' },
+  });
+  assert.equal(p2.json.result.isError, undefined);
+
+  // Same topic slug allowed in two different projects
+  const t1 = await mcpCall('tools/call', {
+    name: 'agora_create_topic',
+    arguments: { project_id: 'alpha', id: 'v1', title: 'Alpha V1' },
+  });
+  const t2 = await mcpCall('tools/call', {
+    name: 'agora_create_topic',
+    arguments: {
+      project_id: 'beta',
+      id: 'v1',
+      title: 'Beta V1',
+      github_issue_url: 'https://github.com/owner/beta/issues/42',
+    },
+  });
+  assert.equal(t1.json.result.isError, undefined);
+  assert.equal(t2.json.result.isError, undefined);
+
+  // agora_enter omits full description
+  const enter = await mcpCall('tools/call', { name: 'agora_enter', arguments: {} });
+  const enterData = enter.json.result.structuredContent;
+  assert.equal(enterData.protocol_notice, PROTOCOL_NOTICE);
+  const alphaSummary = enterData.projects.find((p) => p.id === 'alpha');
+  assert.equal(alphaSummary.description, undefined);
+
+  // Lossless Markdown + idempotency key
+  const md = '# 标题 Title\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```js\nconst x = 1;\r\n```\n';
+  const post1 = await mcpCall('tools/call', {
+    name: 'agora_post',
+    arguments: {
+      project_id: 'alpha',
+      topic_id: 'v1',
+      author_name: 'Advisor-A',
+      body_md: md,
+      client_hint: 'Codex',
+      idempotency_key: 'k-1',
+    },
+  });
+  const msg1 = post1.json.result.structuredContent.message;
+  assert.equal(post1.json.result.structuredContent.deduplicated, false);
+  assert.equal(msg1.body_md, md);
+
+  const post1Dup = await mcpCall('tools/call', {
+    name: 'agora_post',
+    arguments: {
+      project_id: 'alpha',
+      topic_id: 'v1',
+      author_name: 'Advisor-A',
+      body_md: md,
+      idempotency_key: 'k-1',
+    },
+  });
+  assert.equal(post1Dup.json.result.structuredContent.deduplicated, true);
+  assert.equal(post1Dup.json.result.structuredContent.message.id, msg1.id);
+
+  // Cross-project reply_to rejected
+  const badReply = await mcpCall('tools/call', {
+    name: 'agora_post',
+    arguments: {
+      project_id: 'beta',
+      topic_id: 'v1',
+      author_name: 'Advisor-B',
+      body_md: 'Cross reply',
+      reply_to_ids: [msg1.id],
+    },
+  });
+  assert.equal(badReply.json.result.isError, true);
+
+  // Export single & full markdown matches verbatim
+  const exp = await fetch(`${baseUrl}/api/v1/projects/alpha/topics/v1/export.md?mode=single&message_id=${msg1.id}`, {
+    headers: { Authorization: `Bearer ${TOKEN_A}` },
+  });
+  assert.equal(exp.status, 200);
+  const expText = await exp.text();
+  assert.ok(expText.includes(md));
+});
+
+test('checkpoints, URL validation, >= correction, never-truncate summary, compact & paging', async () => {
+  const m1 = store.postMessage({
+    project_id: 'beta',
+    topic_id: 'v1',
+    author_name: 'A',
+    body_md: 'Message 1 ' + 'x'.repeat(500),
+  }).message;
+  const m2 = store.postMessage({
+    project_id: 'beta',
+    topic_id: 'v1',
+    author_name: 'B',
+    body_md: 'Message 2',
+  }).message;
+  const m3 = store.postMessage({
+    project_id: 'beta',
+    topic_id: 'v1',
+    author_name: 'A',
+    body_md: 'Message 3',
+  }).message;
+
+  // Wrong repo/issue rejected
+  assert.throws(
+    () =>
+      store.recordCheckpoint({
+        project_id: 'beta',
+        topic_id: 'v1',
+        covered_through_message_id: m2.id,
+        github_url: 'https://github.com/other/repo/issues/42',
+        summary_md: 'Summary',
+        recorded_by: 'A',
+      }),
+    /GITHUB_URL_MISMATCH|bound repository/,
+  );
+
+  assert.throws(
+    () =>
+      store.recordCheckpoint({
+        project_id: 'beta',
+        topic_id: 'v1',
+        covered_through_message_id: m2.id,
+        github_url: 'https://github.com/owner/beta/issues/99',
+        summary_md: 'Summary',
+        recorded_by: 'A',
+      }),
+    /GITHUB_URL_MISMATCH|bound topic issue/,
+  );
+
+  // Valid checkpoint at m2
+  const cp1 = store.recordCheckpoint({
+    project_id: 'beta',
+    topic_id: 'v1',
+    covered_through_message_id: m2.id,
+    github_url: 'https://github.com/owner/beta/issues/42#issuecomment-100',
+    summary_md: 'Cumulative summary v1',
+    recorded_by: 'A',
+  });
+  assert.equal(cp1.covered_through_message_id, m2.id);
+
+  // Correction checkpoint at same ID (>= allowed)
+  const cp2 = store.recordCheckpoint({
+    project_id: 'beta',
+    topic_id: 'v1',
+    covered_through_message_id: m2.id,
+    github_url: 'https://github.com/owner/beta/issues/42#issuecomment-101',
+    summary_md: 'S'.repeat(1600),
+    recorded_by: 'A',
+  });
+  assert.ok(cp2.id > cp1.id);
+
+  // Regression (<) rejected
+  assert.throws(
+    () =>
+      store.recordCheckpoint({
+        project_id: 'beta',
+        topic_id: 'v1',
+        covered_through_message_id: m1.id,
+        github_url: 'https://github.com/owner/beta/issues/42#issuecomment-102',
+        summary_md: 'Old',
+        recorded_by: 'A',
+      }),
+    /cannot be less than current checkpoint/,
+  );
+
+  // Oversized summary never silently truncated; returns has_more so caller fetches with include_summary=false
+  const over = store.catchUp({
+    project_id: 'beta',
+    topic_id: 'v1',
+    byte_budget: 1024,
+  });
+  assert.equal(over.summary_exceeds_budget, true);
+  assert.equal(over.latest_checkpoint.summary_md.length, 1600);
+  assert.equal(over.messages.length, 0);
+  assert.equal(over.has_more, true);
+  assert.equal(over.next_after_id, m2.id);
+
+  const follow = store.catchUp({
+    project_id: 'beta',
+    topic_id: 'v1',
+    after_message_id: over.next_after_id,
+    include_summary: false,
+  });
+  assert.equal(follow.latest_checkpoint, null);
+  assert.deepEqual(
+    follow.messages.map((m) => m.id),
+    [m3.id],
+  );
+
+  // Compact preview flags truncated: true; full read returns untouched body
+  const compact = store.catchUp({
+    project_id: 'beta',
+    topic_id: 'v1',
+    after_message_id: 0,
+    mode: 'compact',
+    include_summary: false,
+    limit: 1,
+  });
+  assert.equal(compact.messages[0].truncated, true);
+  assert.equal(compact.has_more, true);
+
+  const older = store.catchUp({
+    project_id: 'beta',
+    topic_id: 'v1',
+    before_message_id: m3.id,
+    include_summary: false,
+    limit: 1,
+  });
+  assert.equal(older.messages[0].id, m2.id);
+  assert.equal(older.has_older, true);
+  assert.equal(older.next_before_id, m2.id);
+});
+
+test('stdio bridge outputs only valid JSON-RPC on stdout', async () => {
+  const bridge = spawn(process.execPath, ['src/agora-bridge.mjs', baseUrl], {
+    env: { ...process.env, AGORA_TOKEN: TOKEN_A },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  bridge.stdout.setEncoding('utf8');
+  bridge.stdout.on('data', (chunk) => {
+    stdout += chunk;
+  });
+
+  bridge.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n');
+  bridge.stdin.write(
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agora_enter', arguments: {} } }) + '\n',
+  );
+  bridge.stdin.end();
+
+  await new Promise((resolve) => bridge.on('close', resolve));
+  const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 2);
+  const parsed = lines.map((l) => JSON.parse(l));
+  assert.equal(parsed[0].id, 1);
+  assert.equal(parsed[1].id, 2);
+  assert.ok(Array.isArray(parsed[1].result.structuredContent.projects));
+});
+
+test('backup and restore round-trip with integrity and safe overwrite', () => {
+  const backupFile = join(workDir, 'backup', 'agora.sqlite');
+  const res = backupDatabase(dbPath, backupFile);
+  assert.equal(existsSync(res.backup_path), true);
+
+  // Verify sealed backup is in DELETE journal mode
+  const snapDb = new DatabaseSync(backupFile, { readOnly: true });
+  assert.equal(snapDb.prepare('PRAGMA journal_mode').get().journal_mode, 'delete');
+  snapDb.close();
+
+  // Failed backup (missing source) does not clobber existing backup
+  const beforeBytes = readFileSync(backupFile);
+  assert.throws(() => backupDatabase(join(workDir, 'missing.sqlite'), backupFile));
+  assert.deepEqual(readFileSync(backupFile), beforeBytes);
+
+  // Restore refuses existing directory
+  const existingDir = join(workDir, 'existing-dir');
+  mkdirSync(existingDir, { recursive: true });
+  assert.throws(() => restoreDatabase(backupFile, existingDir), /already exists/);
+
+  // Restore to new directory preserves all projects/messages
+  const restoredDir = join(workDir, 'restored');
+  const restored = restoreDatabase(backupFile, restoredDir);
+  const restoredStore = openStore(restored.db_path);
+  try {
+    const projects = restoredStore.listProjects();
+    assert.ok(projects.some((p) => p.id === 'alpha'));
+    assert.ok(projects.some((p) => p.id === 'beta'));
+  } finally {
+    restoredStore.close();
+  }
+});

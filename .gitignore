@@ -1,0 +1,9 @@
+data/
+backup/
+tmp-smoke/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+*.token
+node_modules/
