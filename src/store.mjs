@@ -9,6 +9,7 @@ const DEFAULT_BYTE_BUDGET = 32768;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const MAX_READ_IDS = 20;
+const MAX_BACKGROUND_BYTES = 4096;
 
 export class AgoraError extends Error {
   constructor(code, message, status = 400) {
@@ -42,6 +43,13 @@ function validateNonEmptyString(value, label, maxLen = 200) {
     throw new AgoraError('INVALID_INPUT', `${label} exceeds max length ${maxLen}.`, 400);
   }
   return value.trim();
+}
+
+function validateBackground(value, label) {
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > MAX_BACKGROUND_BYTES) {
+    throw new AgoraError('INVALID_INPUT', label + ' must be a string of at most 4096 UTF-8 bytes. Put longer material in messages.');
+  }
+  return value;
 }
 
 function normalizeOptionalString(value) {
@@ -316,9 +324,7 @@ export function openStore(dbPath) {
   function createProject({ id, name, description = '', github_repo = null }) {
     validateSlug(id, 'id');
     const cleanName = validateNonEmptyString(name, 'name', 200);
-    if (typeof description !== 'string') {
-      throw new AgoraError('INVALID_INPUT', 'description must be a string.', 400);
-    }
+    validateBackground(description, 'description');
     const repo = validateGithubRepo(github_repo);
     const exists = db.prepare('SELECT 1 FROM projects WHERE id = ?').get(id);
     if (exists) {
@@ -341,11 +347,8 @@ export function openStore(dbPath) {
       args.push(validateNonEmptyString(name, 'name', 200));
     }
     if (description !== undefined) {
-      if (typeof description !== 'string') {
-        throw new AgoraError('INVALID_INPUT', 'description must be a string.', 400);
-      }
       sets.push('description = ?');
-      args.push(description);
+      args.push(validateBackground(description, 'description'));
     }
     if (github_repo !== undefined) {
       sets.push('github_repo = ?');
@@ -436,9 +439,7 @@ export function openStore(dbPath) {
     writable(project);
     validateSlug(id, 'id');
     const cleanTitle = validateNonEmptyString(title, 'title', 200);
-    if (typeof context !== 'string') {
-      throw new AgoraError('INVALID_INPUT', 'context must be a string.', 400);
-    }
+    validateBackground(context, 'context');
     const issueUrl = githubIssue(github_issue_url, project, true);
     const exists = db
       .prepare('SELECT 1 FROM topics WHERE project_id = ? AND id = ?')
@@ -468,11 +469,8 @@ export function openStore(dbPath) {
       args.push(validateNonEmptyString(title, 'title', 200));
     }
     if (context !== undefined) {
-      if (typeof context !== 'string') {
-        throw new AgoraError('INVALID_INPUT', 'context must be a string.', 400);
-      }
       sets.push('context = ?');
-      args.push(context);
+      args.push(validateBackground(context, 'context'));
     }
     if (github_issue_url !== undefined) {
       sets.push('github_issue_url = ?');
@@ -682,6 +680,7 @@ export function openStore(dbPath) {
     const fullChain = mode === 'full' && ((initial && background) || !!coverage);
     const result = {
       ...(background ? { project, topic } : {}),
+      latest_checkpoint_id: latest?.id ?? null,
       latest_checkpoint: background ? latest : null,
       messages: [], has_more: false, has_older: false,
     };
@@ -699,17 +698,19 @@ export function openStore(dbPath) {
       }
     }
     const summaryBytes = Buffer.byteLength(result.latest_checkpoint?.summary_md ?? '');
-    let remaining = Math.max(1024, byte_budget) - summaryBytes;
-    result.summary_exceeds_budget = remaining < 0;
+    const backgroundBytes = background ? Buffer.byteLength(JSON.stringify({ project, topic })) : 0;
+    const budget = Math.max(1024, byte_budget);
+    let remaining = budget - summaryBytes - backgroundBytes;
+    result.summary_exceeds_budget = summaryBytes > budget;
     const rows = db.prepare(`SELECT * FROM messages WHERE project_id=? AND topic_id=?
       AND id ${reverse ? '<' : '>'} ? AND id <= ? ORDER BY id ${reverse ? 'DESC' : 'ASC'} LIMIT ?`)
       .iterate(pid, tid, position, through ?? Number.MAX_SAFE_INTEGER, Math.min(MAX_LIMIT, limit) + 1);
     for (const row of rows) {
       const item = formatMessageRow(row, mode === 'compact');
       const bytes = Buffer.byteLength(JSON.stringify(item));
-      // A large summary gets its own page. A large first message must still advance.
+      // Only a full chain can deliver its summary separately; explicit paging must advance.
       if (result.messages.length === limit || result.messages.length === MAX_LIMIT ||
-          ((summaryBytes || result.messages.length) && bytes > remaining)) {
+          (((fullChain && summaryBytes) || result.messages.length) && bytes > remaining)) {
         result[reverse ? 'has_older' : 'has_more'] = true;
         break;
       }

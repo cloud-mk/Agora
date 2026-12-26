@@ -29,7 +29,8 @@ async function serve(t, options = {}) {
 
 test('SDK OAuth discovery, registration, consent, PKCE, one-use codes, rotation, expiry and restart', async t => {
   let now = Date.now();
-  const base = await serve(t, { now: () => now });
+  const prefixedPassword = 'agora_at_existing';
+  const base = await serve(t, { now: () => now, tokens: [password, prefixedPassword] });
   const resource = base + '/mcp';
   const pm = await discoverOAuthProtectedResourceMetadata(resource);
   assert.equal(pm.resource, resource);
@@ -81,16 +82,31 @@ test('SDK OAuth discovery, registration, consent, PKCE, one-use codes, rotation,
   assert.equal(await ping(token.access_token), 401);
   assert.equal(await ping(next.access_token), 200);
   const restarted = await serve(t, { tokens: ['New456'] });
-  assert.equal(await ping(next.access_token, restarted), 401);
+  for (let i = 0; i < 12; i++) assert.equal(await ping(next.access_token, restarted), 401);
   assert.equal(await ping(password, restarted), 401);
   assert.equal(await ping('New456', restarted), 200);
   const late = await authorize();
   now += 121_000;
   await assert.rejects(exchangeAuthorization(issuer, late));
   now += 3600_000;
-  assert.equal(await ping(next.access_token), 401);
+  for (let i = 0; i < 12; i++) assert.equal(await ping(next.access_token), 401);
+  assert.equal(await ping(password), 200);
+  assert.equal(await ping(prefixedPassword), 200, 'an existing password may share the base token prefix');
+  const login = () => fetch(base + '/login', {
+    method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const session = await login();
+  assert.equal(session.status, 200);
+  const cookie = session.headers.get('set-cookie').split(';')[0];
+  for (let i = 0; i < 10; i++) assert.equal(await ping(prefixedPassword + '-wrong'), 401);
+  assert.equal(await ping(prefixedPassword), 429, 'wrong static passwords still consume the retry allowance');
+  assert.equal((await login()).status, 429);
+  assert.equal((await fetch(base + projects, { headers: { Cookie: cookie } })).status, 200);
   const refreshed = await refresh(next.refresh_token);
   assert.equal(await ping(refreshed.access_token), 200);
+  now += 61_000;
+  assert.equal(await ping(prefixedPassword), 200);
   now += 31 * 86400_000;
   await assert.rejects(refresh(refreshed.refresh_token));
 });
@@ -117,7 +133,7 @@ test('REST and browser session share data, pagination, strict validation, idempo
   assert.equal((await post(messages, { ...data, unexpected: 1 })).status, 400);
   assert.equal((await post(messages, data, { ...browser, Origin: 'https://other.example.org' })).status, 403);
   const first = await (await post(messages, data)).json();
-  assert.ok(first.message.id && !first.message.body_md && first.next.includes('stop'));
+  assert.ok(first.message.id && !first.message.body_md && first.next.includes('message ID'));
   assert.equal((await (await post(messages, data, browser)).json()).deduplicated, true);
   assert.equal((await post(messages, { ...data, body_md: 'different' })).status, 409);
   for (let i = 0; i < 5; i++) {

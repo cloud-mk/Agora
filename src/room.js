@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const base = '/api/v1/projects';
 const drafts = new Map();
-let project, topic, path, last, first, covered, creating, busy = false;
+let project, topic, path, last, first, covered, checkpointId, creating, busy = false;
 
 function say(id, message = '', error = false) {
   $(id).textContent = message;
@@ -105,10 +105,18 @@ function append(page) {
   $('refresh').hidden = page.has_more;
 }
 
-async function next() {
+async function loadNewMessages() {
   const page = await request(path + '/messages?after_message_id=' + last);
-  append(page);
-  if (!page.messages.length) say('result', '已读到最新发言。');
+  const minutesChanged = page.latest_checkpoint_id !== checkpointId;
+  if (minutesChanged) await openTopic(topic.id);
+  else append(page);
+  return { page, minutesChanged };
+}
+
+async function next() {
+  const { page, minutesChanged } = await loadNewMessages();
+  if (minutesChanged) say('result', '纪要已更新，已重新载入。');
+  else if (!page.messages.length) say('result', '已读到最新发言。');
 }
 
 async function earlier() {
@@ -127,12 +135,14 @@ async function openTopic(id) {
   let page = await request(url + '/catch-up');
   const info = page.topic;
   const checkpoint = page.latest_checkpoint;
+  const latestCheckpointId = page.latest_checkpoint_id;
   let summary = checkpoint?.summary_md ?? '';
   while (page.latest_checkpoint?.summary_has_more) {
     page = await request(url + '/catch-up?coverage=' + encodeURIComponent(page.coverage));
     summary += page.latest_checkpoint.summary_md;
   }
   topic = info;
+  checkpointId = latestCheckpointId;
   path = url;
   first = undefined;
   covered = checkpoint?.covered_through_message_id;
@@ -228,10 +238,11 @@ bind('compose', async () => {
   drafts.delete(path);
   $('body').value = '';
   reply(null);
-  say('result', (result.deduplicated ? '已确认原发言 #' : '已发表 #') + result.message.id);
-  const page = await request(path + '/messages?after_message_id=' + last);
-  append(page);
-  if (page.has_more) $('result').append(' · 仍有发言未加载，请继续加载。');
+  const receipt = (result.deduplicated ? '已确认原发言 #' : '已发表 #') + result.message.id;
+  say('result', receipt);
+  const { page, minutesChanged } = await loadNewMessages();
+  if (minutesChanged) say('result', receipt + ' · 纪要已更新。');
+  else if (page.has_more) $('result').append(' · 仍有发言未加载，请继续加载。');
 });
 
 function showForm(kind) {

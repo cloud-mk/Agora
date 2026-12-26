@@ -229,3 +229,106 @@ test('dot segments rejected and only the latest checkpoint retry provides covera
   assert.match(retry.next, /agora_catch_up/);
   assert.equal(s.catchUp(room).latest_checkpoint.summary_md, '更正');
 });
+
+test('background limits use UTF-8 bytes and preserve legacy values during unrelated edits', t => {
+  const s = setup(t);
+  const exact = '文'.repeat(1365) + 'a';
+  assert.equal(Buffer.byteLength(exact), 4096);
+  s.updateProject('orchard', { description: exact });
+  s.updateTopic('orchard', 'soil', { context: exact });
+  const over = exact + '🌿';
+  assert.throws(() => s.createProject({ id: 'large', name: 'Large', description: over }), /4096 UTF-8 bytes/);
+  assert.throws(() => s.createTopic({ project_id: 'orchard', id: 'large', title: 'Large', context: over }), /4096 UTF-8 bytes/);
+  assert.throws(() => s.updateProject('orchard', { description: over }), /4096 UTF-8 bytes/);
+  assert.throws(() => s.updateTopic('orchard', 'soil', { context: over }), /4096 UTF-8 bytes/);
+  assert.equal(s.getProject('orchard').description, exact);
+  assert.equal(s.getTopic('orchard', 'soil').context, exact);
+
+  const legacy = '历史原文'.repeat(10000);
+  s.db.prepare('UPDATE projects SET description=? WHERE id=?').run(legacy, 'orchard');
+  s.db.prepare('UPDATE topics SET context=? WHERE project_id=? AND id=?').run(legacy, 'orchard', 'soil');
+  s.updateProject('orchard', { name: '新名字' });
+  s.updateTopic('orchard', 'soil', { title: '新标题' });
+  const page = s.catchUp(room);
+  assert.equal(page.project.description, legacy);
+  assert.equal(page.topic.context, legacy);
+  assert.equal(page.project.truncated, undefined);
+  assert.equal(page.topic.truncated, undefined);
+});
+
+test('full catch-up counts background bytes while keeping the budget soft and originals readable', t => {
+  const s = setup(t);
+  for (let i = 0; i < 3; i++) s.postMessage({ ...post, body_md: 'X'.repeat(1000) });
+  const all = s.catchUp(room);
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  const budget = bytes({ project: all.project, topic: all.topic }) + bytes(all.messages[0]) + bytes(all.messages[1]) - 1;
+  const first = s.catchUp({ ...room, byte_budget: budget });
+  assert.deepEqual(first.messages.map(m => m.id), [all.messages[0].id]);
+  assert.equal(first.has_more, true);
+  const next = s.catchUp({ ...room, coverage: first.coverage, byte_budget: budget });
+  assert.equal(next.project, undefined);
+  assert.deepEqual(next.messages.map(m => m.id), all.messages.slice(1).map(m => m.id));
+
+  const legacy = 'L'.repeat(100000);
+  s.db.prepare('UPDATE projects SET description=? WHERE id=?').run(legacy, 'orchard');
+  const large = s.catchUp({ ...room, byte_budget: 1024 });
+  assert.equal(large.project.description, legacy);
+  assert.equal(large.messages[0].body_md, 'X'.repeat(1000));
+  assert.equal(large.has_more, true);
+  const continued = s.catchUp({ ...room, coverage: large.coverage, byte_budget: 1024 });
+  assert.equal(continued.project, undefined);
+  assert.ok(continued.next_after_id > large.next_after_id);
+});
+
+test('delta reads expose corrected minutes even when no new messages exist', async t => {
+  const s = setup(t);
+  s.updateProject('orchard', { github_repo: 'example/orchard' });
+  const id = s.postMessage(post).message.id;
+  const initial = s.catchUp(room);
+  assert.equal(initial.latest_checkpoint_id, null);
+  const first = s.recordCheckpoint({ ...archive, covered_through_message_id: id, coverage: initial.coverage });
+  const correction = s.recordCheckpoint({ ...archive, covered_through_message_id: id, coverage: first.coverage, summary_md: '更正决定' });
+  assert.notEqual(first.id, correction.id);
+  const delta = s.catchUp({ ...room, after_message_id: id });
+  assert.deepEqual(delta.messages, []);
+  assert.equal(delta.latest_checkpoint, null);
+  assert.equal(delta.latest_checkpoint_id, correction.id);
+
+  const base = await listen(t, s, { tokens: ['local-fixture'] });
+  const response = await fetch(base + '/api/v1/projects/orchard/topics/soil/messages?after_message_id=' + id,
+    { headers: { Authorization: 'Bearer local-fixture' } });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).latest_checkpoint_id, correction.id);
+});
+
+test('explicit paging advances past an over-budget summary without granting archive coverage', t => {
+  const s = setup(t);
+  s.updateProject('orchard', { github_repo: 'example/orchard' });
+  const ids = Array.from({ length: 4 }, () => s.postMessage(post).message.id);
+  const covered = ids[1];
+  let checkpoint = s.recordCheckpoint({ ...archive, covered_through_message_id: covered,
+    coverage: s.catchUp({ ...room, limit: 2 }).coverage, summary_md: 'S'.repeat(1600) });
+  const cases = [
+    { after_message_id: covered, mode: 'full' },
+    { after_message_id: covered, mode: 'compact' },
+    { before_message_id: ids[3], mode: 'full' },
+    { before_message_id: ids[3], mode: 'compact' },
+    { mode: 'compact' },
+  ];
+  for (const params of cases) {
+    const page = s.catchUp({ ...room, ...params, include_summary: true, byte_budget: 1024, limit: 1 });
+    assert.equal(page.messages.length, 1, JSON.stringify(params));
+    assert.equal(page.coverage, undefined);
+    if (params.before_message_id) assert.ok(page.next_before_id < params.before_message_id);
+    else assert.ok(page.next_after_id > covered);
+  }
+  checkpoint = s.recordCheckpoint({ ...archive, covered_through_message_id: covered,
+    coverage: checkpoint.coverage, summary_md: '文'.repeat(7001) });
+  const older = s.catchUp({ ...room, before_message_id: ids[3], include_summary: true, byte_budget: 1024 });
+  assert.ok(older.next_before_id < ids[3]);
+  assert.equal(older.latest_checkpoint.summary_md, '文'.repeat(7001));
+  const full = s.catchUp({ ...room, byte_budget: 1024 });
+  assert.equal(full.latest_checkpoint_id, checkpoint.id);
+  assert.equal(full.latest_checkpoint.summary_has_more, true);
+  assert.ok(full.coverage);
+});

@@ -11,7 +11,7 @@ function getBaseUrl() {
   }
   const url = new URL(raw);
   if (url.username || url.password || url.search || url.hash) throw new Error('Credentials and parameters do not belong in the URL.');
-  const isLoopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  const isLoopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
     throw new Error('AGORA_URL must use https:// (or http:// on loopback).');
   }

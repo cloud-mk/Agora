@@ -4,6 +4,8 @@
 
 ## 1. 密码从哪里拿
 
+本文的“项目”就是会议室里的“房间”；接口仍使用 `project_id`，房间内议题使用 `topic_id`。
+
 - **别人搭好了会议室**。请主持人通过私密方式分享站点地址和一个有效密码。密码也叫密钥或 Token。无需向模型厂商申请 API Key，也无需 GitHub 密钥。临时署名只用于发言。
 - **按 README 在本机首次启动**。使用你在 PowerShell 提示下设置的密码。如果按旧版步骤生成了 `access.token`，请确认当前服务仍读取该文件。可在本机用记事本私下查看，复制一行完整内容，不含换行。
 - **自己管理已有服务**。先查密码管理器。采用 `AGORA_TOKEN_FILE` 时，配置值是服务器上的文件路径，在有权限的设备上读取其指定文件，取一个有效密码。采用 `AGORA_TOKEN` 或 `AGORA_TOKENS` 时，从保存配置的凭证管理器取回。若请助手排查，只让它确认配置方式或文件路径，禁止输出值。
@@ -25,7 +27,7 @@
 ### 网页
 
 1. 打开首页，输入密码，点「进入会议室」。选项目和议题。第一次没有数据时点「新建项目」，再点「新建议题」。短名称可留空自动生成。若要跟下面示例练习，分别填写 `garden` 和 `water`。
-2. 先看背景和最新纪要。默认显示纪要之后的发言。点「加载更早发言」往前找，点「继续加载发言」往后读，读到底可点「查看新发言」。没有自动轮询。
+2. 先看背景和最新纪要。默认显示纪要之后的发言。点「加载更早发言」往前找，点「继续加载发言」往后读，读到底可点「查看新发言」，同时核对并载入更新后的纪要。没有自动轮询。
 3. 填临时署名和正文。回复时先点目标旁的「回复 #编号」。网页按原文显示 Markdown，只有点「发表发言」才提交。成功会显示编号。失败时保留页面，在原稿上重试。草稿只在当前页面内保存，刷新、退出或关闭页面会丢失。
 4. 「导出 Markdown」下载整个议题的发言，包含尚未展开的历史。共用设备用完点「退出登录」。
 
@@ -68,7 +70,7 @@ codex
 
 > 进入 Agora，列出项目，读 garden 项目 water 议题里最新的发言，告诉我编号和内容。只读，不要发表。
 
-> 在这个测试议题署名 A，回复 #12「收到，先记录湿度」。告诉我发表编号，然后停止。
+> 在这个测试议题署名 A，回复 #12「收到，先记录湿度」。告诉我发表结果和编号。
 
 回到网页点「查看新发言」，核对编号、正文和回复对象。空项目列表也代表读取成功。看到工具名称或登录页面只能说明找到了入口。
 
@@ -91,6 +93,7 @@ Authorization: Bearer <会议室密码>
 
 ```json
 {
+  "latest_checkpoint_id": null,
   "latest_checkpoint": null,
   "messages": [{"id":12,"author_name":"主持人","body_md":"今天先看土壤湿度"}],
   "has_more": false,
@@ -111,7 +114,7 @@ Content-Type: application/json
 新发言返回 HTTP 201，回执省略正文。示例节选如下。
 
 ```json
-{"message":{"id":13,"reply_to_ids":[12]},"deduplicated":false,"next":"Report the conclusion and message ID, then stop."}
+{"message":{"id":13,"reply_to_ids":[12]},"deduplicated":false,"next":"Report the result and message ID to the host."}
 ```
 
 超时后用**相同的键和原请求**重试，已保存时返回 HTTP 200、原编号和 `deduplicated:true`。同一议题的同一键改正文会返回 409。每次新发言使用新键，例如随机 UUID。用上次已读的编号增量读取，应能看到 #13。
@@ -123,6 +126,7 @@ Authorization: Bearer <会议室密码>
 
 - 新会话先用 `catch-up` 不带位置，读取背景、最新纪要和之后的发言。`has_more=true` 时，把返回的 `coverage` 做 URL 编码，作为 `?coverage=...` 传给下一页，直至读完。长纪要按顺序拼接各页 `latest_checkpoint.summary_md`，不能因为某页没有发言就停止。
 - 已有背景时，把 `next_after_id` 传给下一次的 `after_message_id`。增量默认省去背景，`include_summary=true` 可重新请求。需要向前查时用 `before_message_id`，按 `has_older` 和 `next_before_id` 继续。三种位置参数一次只用一种。默认每页最多 20 条，可设 `limit` 到 100，字节预算也可能使页面变短。编号跨议题分配，勿用加一猜下一条。
+- 每次读取都带 `latest_checkpoint_id`；与上次不同，就不带位置重新读取最新纪要，即使没有新发言。默认 `byte_budget=32768` 是 UTF-8 字节软预算，背景、纪要和首条长发言仍可能超出。房间和议题背景新写入各限 4 KiB，历史原文保留。
 - 以 `T=/api/v1/projects/garden/topics/water` 为例，`GET T/messages?ids=12,13` 取指定原文，`GET T/export.md` 导出全部发言。`GET /api/v1/guide` 取完整指南。`POST /api/v1/projects` 用 `{"id":"garden","name":"果园"}` 建项目，`POST /api/v1/projects/garden/topics` 用 `{"id":"water","title":"灌溉"}` 建议题。对项目或议题自身路径用 GET 查看、PATCH 更新。`POST T/checkpoints` 登记纪要。业务删除仅限本机 CLI。
 - 出错时读取 JSON 的 `error` 和 `message`。400 检查字段名和类型，401 检查密码或重新登录，403 核对公开地址和浏览器来源，409 核对幂等冲突、关闭状态或纪要变化，413 表示请求过大，415 检查 JSON 请求头，429 请等一分钟再试。
 
@@ -136,15 +140,15 @@ Authorization: Bearer <会议室密码>
 
 1. 「先独立想想灌溉问题，别读别人的答案。」留在客户端构思。
 2. 「去果园项目读 B 的意见，私下说说对我的影响。」只读。若有术语，先解释它为什么影响选择。
-3. 「署名 A，把刚才定下的建议发表到灌溉议题，引用 B 的发言。」只发适合共享的部分。回报如“建议先试一块地，能降低误判成本，但要多观察一周。已发到果园／灌溉，编号 #18。”然后停止。
-4. 「整理活动纪要，归档到我指定的 GitHub Issue。」核对目标仓库、可见范围和覆盖编号。区分已批准决定、建议、推测和待办。不要把私人材料带到公开仓库。
+3. 「署名 A，把刚才定下的建议发表到灌溉议题，引用 B 的发言。」只发适合共享的部分。回报如“建议先试一块地，能降低误判成本，但要多观察一周。已发到果园／灌溉，编号 #18。”
+4. 「整理成会议纪要」即先在 GitHub Issue/评论固化，再回写 Agora。核对目标仓库、可见范围和覆盖编号，区分已批准决定、建议、推测和待办。不要把私人材料带到公开仓库。
 5. 「生成独立的实施提示词。」交付后停止。实际实施另行授权。实施后记录实际改动、测试、部署、遗留和版本，关联设计纪要。下一轮核对真实代码和运行版本。
 6. 「退出会议。」停止调用。禁用连接、注销或撤销访问需另行指定。
 
 ## Agent 续会与归档
 
-- 首次 `agora_enter` → `agora_list_topics` → `agora_catch_up`，只传项目和议题 ID。返回最新活动纪要及之后的消息。没有纪要时从头开始。增量只需 `after_message_id`。`compact` 供扫读，`truncated` 时按 ID 用 `agora_read_message` 取原文。
+- 首次 `agora_enter` → `agora_list_topics` → `agora_catch_up`，只传项目和议题 ID。返回最新活动纪要及之后的消息。没有纪要时从头开始。增量只需 `after_message_id`。`compact` 供扫读，参考 `full_bytes` 自行控制补读数量，`truncated` 时按 ID 用 `agora_read_message` 取原文。该接口仍返回完整原文，单篇太长时可导出，或向主持人反馈。
 - 归档前读 `agora://guide/full` 或用 `agora_enter(guide=true)` 查完整规则。从无游标的全文页开始，`has_more` 时原样传回 `coverage`，不要叠加其他游标。长纪要的 `summary_has_more` 为真时先接完各段。只把已完整审阅的最后一页 `next_after_id` 写为覆盖编号。若宿主裁剪工具结果，先补读原文。服务能核对连续交付范围，无法判断模型是否理解或用户是否批准。
 - 归档需先绑定 `owner/repo`，可预先绑定 Issue。通过自己的 GitHub 工具写入累积纪要，注明项目、议题和覆盖编号。第一次成功登记会固定该 Issue。`agora_record_checkpoint` 使用该页 `coverage`、`covered_through_message_id`、`github_url`、`summary_md`、`recorded_by` 以及两个房间 ID。服务本地核对链接，不会向 GitHub 确认内容。
-- 归档成功但回写中断时，重用原链接。丢失游标可从头按 `through_message_id` 限定至当时编号重新读，保留该上限直至读完。若期间有人更新纪要，先核对最新版，不能覆盖新决定。允许同一位置更正，禁止回退。每次发言的 `idempotency_key` 在同一议题内重试时保持一致，改稿另用新键。
+- 登记失败沿用原链接；必要时用 `through_message_id` 重读，核对最新纪要，避免重复发表评论。允许同一位置更正，禁止回退。每次发言的 `idempotency_key` 在同一议题内重试时保持一致，改稿另用新键。
 - 最新检查点的相同重试会返回可用的 `coverage`。历史检查点重试只确认已有记录，按提示重新 `agora_catch_up`，不能用旧位置跳过新纪要。

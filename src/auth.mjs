@@ -62,8 +62,12 @@ function consent(id, grant, failed = false) {
 }
 
 export function access({ tokens = [], now = Date.now } = {}, origin) {
-  const hashes = tokens.map(t => t.trim()).filter(Boolean).map(digest);
+  const passwords = tokens.map(t => t.trim()).filter(Boolean);
+  const hashes = passwords.map(digest);
   if (!hashes.length) throw new Error('Configure AGORA_TOKEN, AGORA_TOKENS or AGORA_TOKEN_FILE.');
+  // Keep issued credentials distinguishable without reserving any existing password.
+  let accessPrefix = 'agora_at_';
+  while (passwords.some(value => value.startsWith(accessPrefix))) accessPrefix += '_';
   const clients = temporary(now), pending = temporary(now), codes = temporary(now);
   const sessions = temporary(now), accessTokens = temporary(now), refreshTokens = temporary(now);
   const failures = temporary(now);
@@ -95,7 +99,7 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
     if (scopes.some(s => s && s !== 'agora' && s !== 'offline_access')) throw new InvalidScopeError('Unsupported scope.');
   }
   function issue(clientId, scopes) {
-    const access_token = random(), refresh_token = random();
+    const access_token = accessPrefix + random(), refresh_token = random();
     accessTokens.set(access_token, clientId, 60 * minute);
     refreshTokens.set(refresh_token, { clientId, scopes, access_token }, 30 * day);
     return { access_token, refresh_token, token_type: 'Bearer', expires_in: 3600, scope: scopes.join(' ') };
@@ -206,7 +210,7 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
       }
       const value = /^Bearer +([^\s]+)$/i.exec(header ?? '')?.[1];
       if (!value) return 401;
-      if (path === '/mcp' && accessTokens.get(value)) return 200;
+      if (value.startsWith(accessPrefix)) return path === '/mcp' && accessTokens.get(value) ? 200 : 401;
       return password(req, value);
     },
   };

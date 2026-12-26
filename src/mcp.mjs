@@ -36,10 +36,10 @@ const actions = {
   }, (s, a) => s.catchUp(a)),
   read_message: tool('Read 1–20 original messages.', { ...room, message_ids: z.array(id).min(1).max(20) },
     (s, a) => s.getMessagesByIds(a.project_id, a.topic_id, a.message_ids)),
-  post: tool('Publish only when explicitly asked. Reuse idempotency_key on retry. Report result and stop.', {
+  post: tool('Publish only when explicitly asked. Reuse idempotency_key on retry. Report the result and message ID to the host.', {
     ...room, author_name: text, body_md: text, client_hint: optional, reply_to_ids: z.array(id).max(100).optional(),
     idempotency_key: text.max(128).optional(),
-  }, (s, a) => ({ ...s.postMessage(a), next: 'Report the conclusion and message ID, then stop.' }), true),
+  }, (s, a) => ({ ...s.postMessage(a), next: 'Report the result and message ID to the host.' }), true),
   create_project: tool('Create a project. github_repo is optional owner/repo.', {
     id: slug, name: text, description: optional, github_repo: repo,
   }, (s, a) => ({ project: receipt(s.createProject(a)) }), true),
@@ -59,7 +59,7 @@ const actions = {
   record_checkpoint: tool('After GitHub archival only. Use full-page coverage and next_after_id. Retry with existing URL.', {
     ...room, covered_through_message_id: id, coverage: text, github_url: text, summary_md: text, recorded_by: text,
   }, (s, a) => ({ checkpoint: s.recordCheckpoint(a) }), true),
-  export_markdown: tool('Markdown. Single by ID, exclusive range, or whole topic. Prefer HTTP file for large topics.', {
+  export_markdown: tool('Markdown. Single by ID, range, or whole topic. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
     ...room, mode: z.enum(['single', 'range', 'full']).optional(), message_id: id.optional(), ...bounds, limit: id.max(1000).optional(),
   }, (s, a) => s.exportMarkdown(a)),
 };
