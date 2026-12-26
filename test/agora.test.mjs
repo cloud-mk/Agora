@@ -4,7 +4,7 @@ import { bridge } from '../src/agora-bridge.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { after, before, test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
@@ -35,7 +35,7 @@ async function mcpCall(method, params, id = 1, token = TOKEN_A) {
   return { status: res.status, json, data };
 }
 
-before(async () => {
+beforeEach(async () => {
   workDir = mkdtempSync(join(tmpdir(), 'agora-test-'));
   dbPath = join(workDir, 'data', 'agora.sqlite');
   store = openStore(dbPath);
@@ -45,7 +45,7 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${addr.port}`;
 });
 
-after(async () => {
+afterEach(async () => {
   if (server) await new Promise((resolve) => server.close(resolve));
   if (store) store.close();
   if (workDir && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
@@ -212,6 +212,8 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
 });
 
 test('checkpoints, URL validation, >= correction, never-truncate summary, compact & paging', async () => {
+  store.createProject({ id: 'beta', name: 'Beta', github_repo: 'owner/beta' });
+  store.createTopic({ project_id: 'beta', id: 'v1', title: 'Beta', github_issue_url: 'https://github.com/owner/beta/issues/42' });
   const m1 = store.postMessage({
     project_id: 'beta',
     topic_id: 'v1',
@@ -377,6 +379,7 @@ test('stdio bridge outputs only valid JSON-RPC on stdout', async () => {
 });
 
 test('backup and restore round-trip with integrity and safe overwrite', () => {
+  for (const id of ['alpha', 'beta']) store.createProject({ id, name: id });
   const backupFile = join(workDir, 'backup', 'agora.sqlite');
   const res = backupDatabase(dbPath, backupFile);
   assert.equal(existsSync(res.backup_path), true);

@@ -1,52 +1,213 @@
-import { createRemoteJWKSet, jwtVerify } from 'jose';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import express from 'express';
+import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import {
+  InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError,
+} from '@modelcontextprotocol/sdk/server/auth/errors.js';
 
+const random = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(value).digest();
+const minute = 60_000;
+const day = 1440 * minute;
+const local = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-function https(value) {
-  const url = new URL(value);
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
-    throw new Error('Expected an HTTPS URL without credentials, query or fragment.');
-  }
-  return url;
+function validUrl(raw) {
+  if (typeof raw !== 'string' || !URL.canParse(raw) || /[\s\\#]/.test(raw)) return false;
+  const u = new URL(raw);
+  return !(u.username || u.password) &&
+    (u.protocol === 'https:' || (u.protocol === 'http:' && local.has(u.hostname)));
 }
 
-// Use an existing authorization server. No password handling, DCR, refresh tokens or accounts here.
-export function access({ tokens = [], publicUrl, issuer, jwksUrl, subject }, verificationKey) {
-  const hashes = tokens.map(t => t.trim()).filter(Boolean).map(digest);
-  const origin = publicUrl && https(publicUrl).origin;
-  if (origin && https(publicUrl).pathname !== '/') throw new Error('Configure the site origin only.');
-  if (issuer || jwksUrl || subject) {
-    if (!issuer || !jwksUrl || !subject || !origin) throw new Error('Incomplete Agora OAuth configuration.');
-    https(issuer);
-  } else if (!hashes.length) {
-    throw new Error('Configure Agora credentials before starting.');
+export function siteOrigin(raw) {
+  if (!validUrl(raw) || new URL(raw).pathname !== '/' || raw.includes('?')) {
+    throw new Error('AGORA_PUBLIC_URL must be an HTTPS origin or a loopback HTTP origin.');
   }
-  const keys = issuer && (verificationKey ?? createRemoteJWKSet(https(jwksUrl)));
-  const metadata = issuer && {
-    resource: origin + '/mcp', authorization_servers: [issuer],
-    scopes_supported: ['agora'], bearer_methods_supported: ['header'],
-  };
+  return new URL(raw).origin;
+}
+
+// No timers or user database. Each process owns bounded, short-lived grants.
+function temporary(now, max = 512) {
+  const entries = new Map();
+  function get(key) {
+    const entry = entries.get(key);
+    if (entry?.until > now()) return entry.value;
+    entries.delete(key);
+  }
   return {
-    origin, metadata, hasStaticToken: hashes.length > 0,
-    challenge: metadata
-      ? 'Bearer resource_metadata="' + origin + '/.well-known/oauth-protected-resource/mcp", scope="agora"'
-      : 'Bearer realm="Agora"',
-    async accepts(header, path) {
-      const token = /^Bearer ([^\s]+)$/i.exec(header ?? '')?.[1];
-      if (!token) return false;
-      const provided = digest(token);
-      if (hashes.some(hash => timingSafeEqual(hash, provided))) return true;
-      if (!keys || path !== '/mcp') return false;
-      try {
-        const { payload } = await jwtVerify(token, keys, {
-          algorithms: ['RS256', 'ES256'], issuer, audience: metadata.resource, subject,
-          requiredClaims: ['exp', 'scope'],
-        });
-        return typeof payload.scope === 'string' && payload.scope.split(' ').includes('agora');
-      } catch {
-        return false;
+    get,
+    set(key, value, ttl) {
+      for (const id of entries.keys()) get(id);
+      if (entries.size >= max) entries.delete(entries.keys().next().value);
+      entries.set(key, { value, until: now() + ttl });
+    },
+    remove(key) { entries.delete(key); },
+  };
+}
+
+function escape(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+
+function consent(id, grant, failed = false) {
+  return `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>授权连接 · Agora</title><link rel="stylesheet" href="/room.css">
+    <main class="card narrow"><div class="brand">Agora</div><h1>允许助手连接会议室？</h1>
+    <p>此应用将能读取所有项目、发表意见和维护议题。仅在你主动发起连接并认识以下回调地址时继续。</p>
+    <p>应用自报名称 · ${escape(grant.name)}</p><code>${escape(grant.redirectUri)}</code>
+    <form method="post" action="/consent"><input type="hidden" name="request" value="${id}">
+    <label>会议室密码<input type="password" name="password" required autocomplete="current-password"></label>
+    ${failed ? '<p role="alert">密码不正确，请重试。</p>' : ''}
+    <button type="submit">允许连接</button> <button class="secondary" name="deny" value="yes" formnovalidate>拒绝</button>
+    </form></main></html>`;
+}
+
+export function access({ tokens = [], now = Date.now } = {}, origin) {
+  const hashes = tokens.map(t => t.trim()).filter(Boolean).map(digest);
+  if (!hashes.length) throw new Error('Configure AGORA_TOKEN, AGORA_TOKENS or AGORA_TOKEN_FILE.');
+  const clients = temporary(now), pending = temporary(now), codes = temporary(now);
+  const sessions = temporary(now), accessTokens = temporary(now), refreshTokens = temporary(now);
+  const failures = temporary(now);
+  const resource = origin + '/mcp';
+  const cookieName = origin.startsWith('https:') ? '__Host-agora' : 'agora';
+  const cookieFlags = '; HttpOnly; SameSite=Strict; Path=/' + (origin.startsWith('https:') ? '; Secure' : '');
+  const cookieId = req => req.headers.cookie?.split(/;\s*/).find(s => s.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
+
+  function password(req, value) {
+    const ip = req.socket.remoteAddress;
+    const count = failures.get(ip) ?? 0;
+    if (count >= 10) return 429;
+    const supplied = digest(typeof value === 'string' ? value : '');
+    if (hashes.some(h => timingSafeEqual(h, supplied))) {
+      failures.remove(ip);
+      return 200;
+    }
+    failures.set(ip, count + 1, minute);
+    return 401;
+  }
+
+  function grantFor(client, code) {
+    const grant = codes.get(code);
+    if (!grant || grant.clientId !== client.client_id) throw new InvalidGrantError('Unknown or expired code.');
+    return grant;
+  }
+  function checkTarget(target, scopes = []) {
+    if (target && target.href !== resource) throw new InvalidTargetError('Use the Agora MCP URL.');
+    if (scopes.some(s => s && s !== 'agora' && s !== 'offline_access')) throw new InvalidScopeError('Unsupported scope.');
+  }
+  function issue(clientId, scopes) {
+    const access_token = random(), refresh_token = random();
+    accessTokens.set(access_token, clientId, 60 * minute);
+    refreshTokens.set(refresh_token, { clientId, scopes, access_token }, 30 * day);
+    return { access_token, refresh_token, token_type: 'Bearer', expires_in: 3600, scope: scopes.join(' ') };
+  }
+
+  const provider = {
+    clientsStore: {
+      getClient: id => clients.get(id),
+      registerClient(client) {
+        const redirects = client.redirect_uris;
+        if (!redirects.length || redirects.length > 10 || redirects.some(u => !validUrl(u) || u.length > 2048)) {
+          throw new InvalidClientMetadataError('Register 1–10 HTTPS or loopback callback URLs.');
+        }
+        const method = client.token_endpoint_auth_method ?? 'client_secret_post';
+        if (!['none', 'client_secret_post'].includes(method)) throw new InvalidClientMetadataError('Unsupported client authentication.');
+        clients.set(client.client_id, client, 30 * day);
+        return client;
+      },
+    },
+    authorize(client, params, res) {
+      checkTarget(params.resource, params.scopes);
+      if (!validUrl(params.redirectUri) || !/^[\w-]{43}$/.test(params.codeChallenge)) {
+        throw new InvalidRequestError('Use a valid callback and S256 challenge.');
       }
+      const id = random();
+      const grant = { ...params, clientId: client.client_id, name: client.client_name || 'MCP client' };
+      pending.set(id, grant, 5 * minute);
+      res.type('html').send(consent(id, grant));
+    },
+    challengeForAuthorizationCode(client, code) {
+      return grantFor(client, code).codeChallenge;
+    },
+    // SDK checks PKCE asynchronously. Recheck and consume atomically after that await.
+    exchangeAuthorizationCode(client, code, _verifier, redirect, target) {
+      const grant = grantFor(client, code);
+      checkTarget(target);
+      if (grant.redirectUri !== redirect) throw new InvalidGrantError('Callback mismatch.');
+      codes.remove(code);
+      return issue(client.client_id, grant.scopes.length ? grant.scopes : ['agora']);
+    },
+    exchangeRefreshToken(client, token, scopes, target) {
+      const grant = refreshTokens.get(token);
+      if (!grant || grant.clientId !== client.client_id) throw new InvalidGrantError('Refresh token expired or already used.');
+      checkTarget(target, scopes);
+      if (scopes?.some(s => !grant.scopes.includes(s))) throw new InvalidScopeError('Scope cannot be expanded.');
+      refreshTokens.remove(token);
+      accessTokens.remove(grant.access_token);
+      return issue(client.client_id, scopes ?? grant.scopes);
+    },
+  };
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('query parser', 'simple');
+  app.post('/consent', express.urlencoded({ extended: false, limit: '8kb', inflate: false }), (req, res) => {
+    const id = req.body?.request;
+    const grant = pending.get(id);
+    if (!grant) return res.status(400).send('本次请求已失效，请从客户端重新连接。');
+    const callback = new URL(grant.redirectUri);
+    if (grant.state) callback.searchParams.set('state', grant.state);
+    if (req.body.deny) callback.searchParams.set('error', 'access_denied');
+    else {
+      const status = password(req, req.body.password);
+      if (status === 429) return res.status(429).send('尝试过多，请一分钟后再试。');
+      if (status !== 200) return res.status(status).type('html').send(consent(id, grant, true));
+      const code = random();
+      codes.set(code, grant, 2 * minute);
+      callback.searchParams.set('code', code);
+    }
+    pending.remove(id);
+    res.redirect(303, callback.href);
+  });
+
+  app.use('/token', express.urlencoded({ extended: false, inflate: false }), (req, res, next) => {
+    if (req.body?.grant_type === 'authorization_code' && !/^[A-Za-z0-9._~-]{43,128}$/.test(req.body.code_verifier ?? '')) {
+      return res.status(400).json({ error: 'invalid_grant', error_description: 'Invalid PKCE verifier.' });
+    }
+    next();
+  });
+  app.use(mcpAuthRouter({
+    provider, issuerUrl: new URL(origin), resourceServerUrl: new URL(resource),
+    scopesSupported: ['agora', 'offline_access'], resourceName: 'Agora',
+    serviceDocumentationUrl: new URL('/llms.txt', origin),
+  }));
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+  });
+
+  return {
+    origin, app, password,
+    challenge: 'Bearer resource_metadata="' + origin + '/.well-known/oauth-protected-resource/mcp", scope="agora"',
+    login(req, res) {
+      const id = random();
+      sessions.remove(cookieId(req));
+      sessions.set(id, true, 7 * day);
+      res.setHeader('Set-Cookie', cookieName + '=' + id + '; Max-Age=604800' + cookieFlags);
+    },
+    logout(req, res) {
+      sessions.remove(cookieId(req));
+      res.setHeader('Set-Cookie', cookieName + '=; Max-Age=0' + cookieFlags);
+    },
+    authorize(req, path) {
+      const header = req.headers.authorization;
+      if (!header && path.startsWith('/api/v1/') && sessions.get(cookieId(req))) {
+        if (req.method !== 'GET' && req.headers.origin !== origin) return 403;
+        return 200;
+      }
+      const value = /^Bearer +([^\s]+)$/i.exec(header ?? '')?.[1];
+      if (!value) return 401;
+      if (path === '/mcp' && accessTokens.get(value)) return 200;
+      return password(req, value);
     },
   };
 }

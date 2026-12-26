@@ -1,6 +1,6 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE, ENTER_RULES, GUIDE } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
@@ -39,7 +39,7 @@ const actions = {
   post: tool('Publish only when explicitly asked. Reuse idempotency_key on retry. Report result and stop.', {
     ...room, author_name: text, body_md: text, client_hint: optional, reply_to_ids: z.array(id).max(100).optional(),
     idempotency_key: text.max(128).optional(),
-  }, (s, a) => s.postMessage(a), true),
+  }, (s, a) => ({ ...s.postMessage(a), next: 'Report the conclusion and message ID, then stop.' }), true),
   create_project: tool('Create a project. github_repo is optional owner/repo.', {
     id: slug, name: text, description: optional, github_repo: repo,
   }, (s, a) => ({ project: receipt(s.createProject(a)) }), true),
@@ -79,13 +79,21 @@ const tools = Object.entries(actions).map(([key, { description, schema, write }]
   const { $schema, ...inputSchema } = z.toJSONSchema(schema, { target: 'draft-7' });
   return {
     name: 'agora_' + key, description, inputSchema,
-    annotations: { readOnlyHint: !write, destructiveHint: key === 'update_meta', openWorldHint: false },
+    annotations: { readOnlyHint: !write, destructiveHint: false, openWorldHint: false },
   };
 });
 
 export async function handleMcp(store, req, res, payload) {
-  const server = new Server({ name: 'agora', version: '1.0.0' }, {
-    capabilities: { tools: {} }, instructions: INITIALIZE_INSTRUCTIONS,
+  const server = new Server({ name: 'agora', version: '1.1.0' }, {
+    capabilities: { tools: {}, resources: {} }, instructions: INITIALIZE_INSTRUCTIONS,
+  });
+  const uri = 'agora://guide/full';
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({
+    resources: [{ uri, name: 'Agora meeting guide', mimeType: 'text/plain' }],
+  }));
+  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+    if (params.uri !== uri) throw new McpError(ErrorCode.InvalidParams, 'Unknown Agora resource.');
+    return { contents: [{ uri, mimeType: 'text/plain', text: GUIDE.join('\n') }] };
   });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, ({ params }) => {

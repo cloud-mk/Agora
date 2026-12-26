@@ -10,6 +10,10 @@ function parseFlags(args) {
   const flags = {};
   for (let i = 0; i < args.length; i++) {
     const token = args[i];
+    if (token === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
     if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = args[i + 1];
@@ -63,6 +67,7 @@ Usage:
   node src/cli.mjs topic create <project_id> <topic_id> --title <title> [--context <md>] [--issue <url>]
   node src/cli.mjs topic update <project_id> <topic_id> [--title <title>] [--context <md>] [--issue <url>] [--status open|closed]
   node src/cli.mjs topic delete <project_id> <topic_id> --confirm <project_id>/<topic_id>
+  node src/cli.mjs export <project> <topic> [--out <new-file>]
   node src/cli.mjs backup [--out <path>]
   node src/cli.mjs restore <backup_file> <new_data_dir>
 
@@ -100,13 +105,20 @@ function main() {
     if (!['127.0.0.1', '::1', 'localhost'].includes(host)) throw new Error('Use a loopback listener behind HTTPS.');
     const store = openStore(dbPath);
     const server = createAgoraServer(store, {
-      tokens, publicUrl: process.env.AGORA_PUBLIC_URL, issuer: process.env.AGORA_ISSUER,
-      jwksUrl: process.env.AGORA_JWKS_URL, subject: process.env.AGORA_SUBJECT,
+      tokens, publicUrl: process.env.AGORA_PUBLIC_URL || (host === '127.0.0.1' ? undefined :
+        'http://' + (host === '::1' ? '[::1]' : host) + ':' + port),
     });
     server.listen(port, host, () => {
       console.error(`[agora] listening on http://${host}:${port} (db: ${dbPath})`);
     });
+    let closing = false;
     const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      setTimeout(() => {
+        server.closeAllConnections();
+        process.exit(1);
+      }, 5000).unref();
       server.close(() => {
         store.close();
         process.exit(0);
@@ -114,6 +126,21 @@ function main() {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    return;
+  }
+
+  if (cmd === 'export') {
+    const { positional, flags } = parseFlags(sub ? [sub, ...rest] : rest);
+    if (positional.length !== 2 || flags.out === true) throw new Error('Usage: export <project> <topic> [--out <new-file>]');
+    const store = openStore(getDbPath(flags));
+    try {
+      const [project_id, topic_id] = positional;
+      const { markdown } = store.exportMarkdown({ project_id, topic_id });
+      if (flags.out) writeFileSync(flags.out, markdown, { flag: 'wx', mode: 0o600 });
+      else process.stdout.write(markdown);
+    } finally {
+      store.close();
+    }
     return;
   }
 

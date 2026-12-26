@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "agora": {
+      "serverUrl": "https://room.example.org/mcp"
+    }
+  }
+}

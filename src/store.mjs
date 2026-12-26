@@ -59,6 +59,9 @@ function validateGithubRepo(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(value.trim())) {
     throw new AgoraError('INVALID_INPUT', 'github_repo must be "owner/repo" or null.', 400);
   }
+  if (value.trim().split('/').some(part => part === '.' || part === '..')) {
+    throw new AgoraError('INVALID_INPUT', 'GitHub owner and repository cannot be dot segments.');
+  }
   return value.trim();
 }
 
@@ -67,7 +70,8 @@ function githubIssue(value, project, binding = false) {
   const fail = () => {
     throw new AgoraError('GITHUB_URL_MISMATCH', 'Expected a GitHub Issue in the bound repository, matching the bound topic issue.');
   };
-  if (!project.github_repo || typeof value !== 'string') fail();
+  if (!project.github_repo || typeof value !== 'string' ||
+      value.split('/').some(part => /^(?:\.|%2e){1,2}$/i.test(part))) fail();
   let url;
   try { url = new URL(value); } catch { fail(); }
   if (url.origin !== 'https://github.com' || url.username || url.password || url.search ||
@@ -765,14 +769,17 @@ export function openStore(dbPath) {
     if (topic.github_issue_url && githubIssue(topic.github_issue_url, project, true) !== validUrl.split('#')[0]) {
       throw new AgoraError('GITHUB_URL_MISMATCH', 'URL must match the bound topic issue.');
     }
-    const previous = db.prepare('SELECT * FROM checkpoints WHERE project_id=? AND topic_id=? AND github_url=? ORDER BY id DESC LIMIT 1')
-      .get(project_id, topic_id, validUrl);
-    if (previous && previous.covered_through_message_id === covered_through_message_id &&
-        previous.summary_md === summary_md) {
-      return { ...formatCheckpointReceipt(previous), deduplicated: true };
+    const latest = getLatestCheckpoint(project_id, topic_id);
+    const previous = db.prepare(`SELECT * FROM checkpoints WHERE project_id=? AND topic_id=? AND github_url=?
+      AND covered_through_message_id=? AND summary_md=? ORDER BY id DESC LIMIT 1`)
+      .get(project_id, topic_id, validUrl, covered_through_message_id, summary_md);
+    if (previous) {
+      const resume = latest.id === previous.id
+        ? { coverage: cursor(project_id, topic_id, latest, covered_through_message_id) }
+        : { next: 'Historical checkpoint. Restart agora_catch_up without a cursor.' };
+      return { ...formatCheckpointReceipt(previous), deduplicated: true, ...resume };
     }
     writable(project, topic);
-    const latest = getLatestCheckpoint(project_id, topic_id);
     if (latest && covered_through_message_id < latest.covered_through_message_id) {
       throw new AgoraError(
         'CHECKPOINT_REGRESSION',

@@ -56,6 +56,7 @@ export async function bridge(input, output, base, token) {
         },
         body: JSON.stringify(msg),
       });
+      const body = await response.text();
       if (isNotification) continue;
       if (!response.ok) {
         console.error(`[agora-bridge] HTTP ${response.status} from ${endpoint}`);
@@ -66,7 +67,14 @@ export async function bridge(input, output, base, token) {
         });
         continue;
       }
-      const result = await response.json();
+      if (response.status === 202 || response.status === 204 || !body.trim()) {
+        sendStdout({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'No JSON-RPC result received.' } });
+        continue;
+      }
+      const result = JSON.parse(body);
+      if (result?.jsonrpc !== '2.0' || result.id !== msg.id || !('result' in result || 'error' in result)) {
+        throw new Error('Invalid JSON-RPC response');
+      }
       if (msg.method === 'initialize') version = result.result?.protocolVersion;
       sendStdout(result);
     } catch (err) {

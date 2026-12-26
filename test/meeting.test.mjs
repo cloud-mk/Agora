@@ -7,8 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { generateKeyPair, SignJWT } from 'jose';
-import { access } from '../src/auth.mjs';
 import { backupDatabase, restoreDatabase, verifyIntegrity } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
 import { openStore } from '../src/store.mjs';
@@ -50,6 +48,12 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     assert.ok(tools.find(x => x.name === 'agora_enter').annotations.readOnlyHint);
     assert.equal(tools.find(x => x.name === 'agora_post').annotations.readOnlyHint, false);
     assert.ok(!tools.some(x => x.name.includes('delete')));
+    assert.equal(tools.find(x => x.name === 'agora_update_meta').annotations.destructiveHint, false);
+    const uri = 'agora://guide/full';
+    assert.equal((await c.listResources()).resources[0].uri, uri);
+    const guide = await c.readResource({ uri });
+    const entry = await c.callTool({ name: 'agora_enter', arguments: { guide: true } });
+    assert.equal(guide.contents[0].text, JSON.parse(entry.content[0].text).rules.join('\n'));
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });
       assert.ok(!r.isError, r.content[0].text);
@@ -155,10 +159,11 @@ test('scope, GitHub normalization, database constraints, conflicting retries and
 
 test('public page and OAuth discovery disclose no room data, deny untrusted origins and unauthenticated calls', async t => {
   const s = setup(t);
-  const base = await listen(t, s, { publicUrl: 'https://room.example.org', issuer: 'https://login.example.org',
-    jwksUrl: 'https://login.example.org/keys', subject: 'owner' });
+  const base = await listen(t, s, { publicUrl: 'https://room.example.org', tokens: ['test-credential'] });
   const page = await (await fetch(base)).text();
-  assert.ok(page.includes('Codex') && !page.includes('果园'));
+  assert.ok(page.includes('https://room.example.org/mcp') && !page.includes('果园'));
+  const guide = await (await fetch(base + '/llms.txt')).text();
+  assert.ok(guide.includes('https://room.example.org/mcp') && !guide.includes('果园') && !guide.includes('test-credential'));
   const res = await fetch(base + '/mcp');
   assert.equal(res.status, 401);
   assert.match(res.headers.get('www-authenticate'), /resource_metadata/);
@@ -166,21 +171,6 @@ test('public page and OAuth discovery disclose no room data, deny untrusted orig
   assert.equal(meta.resource, 'https://room.example.org/mcp');
   assert.equal((await fetch(base + '/api/v1/projects')).status, 401);
   assert.equal((await fetch(base + '/mcp', { headers: { Origin: 'https://other.example.org' } })).status, 403);
-});
-
-test('OAuth access token signature, issuer, expiry, subject, audience and scope are mandatory', async () => {
-  const { privateKey, publicKey } = await generateKeyPair('ES256');
-  const issuer = 'https://issuer.example.org';
-  const auth = access({ publicUrl: 'https://room.example.org', issuer, jwksUrl: issuer + '/keys', subject: 'owner' }, publicKey);
-  const sign = async (claims, key = privateKey) => 'Bearer ' + await new SignJWT({
-    iss: issuer, sub: 'owner', aud: 'https://room.example.org/mcp', exp: Math.floor(Date.now() / 1000) + 60, scope: 'agora', ...claims,
-  }).setProtectedHeader({ alg: 'ES256' }).sign(key);
-  assert.ok(await auth.accepts(await sign({}), '/mcp'));
-  for (const claims of [{ exp: 1 }, { sub: 'another-user' }, { aud: 'other' }, { scope: 'other' }, { iss: 'other' }]) {
-    assert.equal(await auth.accepts(await sign(claims), '/mcp'), false);
-  }
-  assert.equal(await auth.accepts(await sign({}, (await generateKeyPair('ES256')).privateKey), '/mcp'), false);
-  assert.equal(await auth.accepts(await sign({}), '/api/v1/projects'), false);
 });
 
 test('long cumulative minutes split at Unicode boundaries, then resume without repeating background', t => {
@@ -204,4 +194,38 @@ test('long cumulative minutes split at Unicode boundaries, then resume without r
   assert.equal(whole + page.latest_checkpoint.summary_md, summary_md);
   assert.deepEqual(page.messages.map(m => m.id), [later]);
   assert.equal(s.exportMarkdown({ ...room, mode: 'single', message_id: id }).markdown, post.body_md);
+});
+
+test('a failed final write rolls back the entire post and a closed topic stays read-only', t => {
+  const s = setup(t);
+  const before = s.getTopic('orchard', 'soil');
+  s.db.exec("CREATE TEMP TRIGGER fail_post BEFORE UPDATE ON projects BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;");
+  assert.throws(() => s.postMessage(post), /synthetic failure/);
+  assert.deepEqual(s.getTopic('orchard', 'soil'), before);
+  assert.equal(s.catchUp(room).messages.length, 0);
+  s.db.exec('DROP TRIGGER fail_post');
+  s.postMessage(post);
+  s.updateTopic('orchard', 'soil', { status: 'closed' });
+  assert.throws(() => s.postMessage(post), { code: 'READ_ONLY' });
+  assert.deepEqual(s.catchUp(room).messages.map(m => m.body_md), [post.body_md]);
+});
+
+test('dot segments rejected and only the latest checkpoint retry provides coverage', t => {
+  const s = setup(t);
+  for (const github_repo of ['./repo', '../repo', 'owner/.', 'owner/..']) {
+    assert.throws(() => s.updateProject('orchard', { github_repo }), { code: 'INVALID_INPUT' });
+  }
+  s.updateProject('orchard', { github_repo: 'example/orchard' });
+  assert.throws(() => s.updateTopic('orchard', 'soil', {
+    github_issue_url: 'https://github.com/x/%2e./example/orchard/issues/12',
+  }), { code: 'GITHUB_URL_MISMATCH' });
+  const covered_through_message_id = s.postMessage(post).message.id;
+  const request = { ...archive, covered_through_message_id, coverage: s.catchUp(room).coverage };
+  const first = s.recordCheckpoint(request);
+  assert.deepEqual(s.recordCheckpoint(request), { ...first, deduplicated: true });
+  s.recordCheckpoint({ ...request, coverage: first.coverage, summary_md: '更正' });
+  const retry = s.recordCheckpoint(request);
+  assert.equal(retry.coverage, undefined);
+  assert.match(retry.next, /agora_catch_up/);
+  assert.equal(s.catchUp(room).latest_checkpoint.summary_md, '更正');
 });

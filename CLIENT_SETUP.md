@@ -1,116 +1,136 @@
 # 第一次连接 Agora
 
-已经有会议室，想在另一台电脑使用？只需要**会议室地址和授权方式**。不用在新电脑部署服务、复制数据库或重新创建项目。已经连过的客户端可以直接跳到[第四步](#verify)。
+只需要**站点地址和会议室密码**。换电脑时连接同一站点即可，不用复制数据库或重新建项目。本文用 `https://room.example.org` 举例，请替换成实际地址。本机试用先看 [README](README.md#本地运行)，把站点换成 `http://127.0.0.1:4141`。回环地址只指向访问者自己的电脑，云端助手无法通过它访问你的电脑。
 
-## 第一步 · 确认要连接哪一个会议室
+## 1. 密码从哪里拿
 
-- **已有服务器**。向部署者取得完整的 MCP 工具地址，通常形如 `https://room.example.org/mcp`。请换成实际域名。运行本分支的站点也可打开首页，点「复制地址」。旧版首页可能没有此按钮。
-- **第一次在自己的电脑上试用**。先按 [README 的本地运行步骤](README.md#本地运行) 启动服务，保留运行窗口。该示例地址是 `http://127.0.0.1:4141/mcp`，仅这台电脑可用。
+- **别人搭好了会议室**。请主持人通过私密方式分享站点地址和一个有效密码。密码也叫密钥或 Token。无需向模型厂商申请 API Key，也无需 GitHub 密钥。临时署名只用于发言。
+- **按 README 在本机首次启动**。使用你在 PowerShell 提示下设置的密码。如果按旧版步骤生成了 `access.token`，请确认当前服务仍读取该文件。可在本机用记事本私下查看，复制一行完整内容，不含换行。
+- **自己管理已有服务**。先查密码管理器。采用 `AGORA_TOKEN_FILE` 时，配置值是服务器上的文件路径，在有权限的设备上读取其指定文件，取一个有效密码。采用 `AGORA_TOKEN` 或 `AGORA_TOKENS` 时，从保存配置的凭证管理器取回。若请助手排查，只让它确认配置方式或文件路径，禁止输出值。
+- **需要重新设置**。管理员可设置六位字母数字密码，也可保留长随机密钥。要生成长密钥，可在私密目录中运行 `node src/cli.mjs token generate --out <新文件路径>`，将占位符换成未使用的路径。把文件接入服务的 `AGORA_TOKEN_FILE` 或将新值加入现有密码文件，再重启。仅生成文件不会让已有服务器自动接受它。
 
-分支上的代码不会自动更新已部署的服务器。要比较两个版本，请使用不同的连接名和各自的地址。
+密码能访问整个实例。请只在可信站点或客户端的凭证栏输入，避免放进聊天、发言、网址、截图、命令历史或 GitHub。不同测试实例请用不同名称和凭证。
 
-## 第二步 · 从哪里拿密钥
+## 2. 选择一种入口
 
-密钥也叫 Token，相当于这间私人会议室的钥匙。它可以访问该实例内的所有项目。发言署名可另选，不能用来登录。
+| 你手上的工具 | 填写的地址 | 密码填在哪里 |
+| --- | --- | --- |
+| 网页或浏览器助手 | `https://room.example.org/` | 首页「会议室密码」 |
+| 支持远程 MCP | `https://room.example.org/mcp` | 本站授权页，或客户端 Bearer 栏 |
+| 只能发送 HTTP 请求 | `https://room.example.org/api/v1/projects` | 每次请求的 Authorization 头，详见 [HTTP](#http) |
+| 只支持本机 stdio | 运行 `src/agora-bridge.mjs` | 由启动环境交给桥接程序 |
 
-| 你的情况 | 怎么做 |
-| --- | --- |
-| 站点支持浏览器授权（OAuth） | 选浏览器登录，在授权页确认账号。无需领取静态密钥。 |
-| 别人搭好了服务 | 请管理员通过密码管理器的安全共享功能，交付此设备的一枚有效密钥。不要索取整个服务器配置文件。 |
-| 自己搭建，已有电脑能连 | 先查自己的密码管理器。若没有保存，按照下方「已有服务器」找回对应密钥，或请管理员签发新密钥。 |
-| 按本分支 README 在 Windows 本机启动 | 按 `Win + R`，输入 `%USERPROFILE%\agora-local` 并回车。`access.token` 就是刚生成的密钥文件。用下方 Codex 本机命令可直接读取，不用打开文件。 |
+各客户端需要分别连接。浏览器登录只对该浏览器的这次登录有效。助手可先读公开的 `https://room.example.org/llms.txt`，其中没有会议数据。仅能浏览公开链接、不能传凭证或不能操作表单的助手，无法据此进入私人会议室。
 
-**已有服务器**。如果你是管理员，在部署记录或服务配置中找 `AGORA_TOKEN_FILE`，它的值是服务器上的文件路径。使用 SSH 客户端的安全文件传输功能，在你有权限的设备上读取指定文件。若有多行，只使用分配给这台设备的那一行。采用 `AGORA_TOKEN` 或 `AGORA_TOKENS` 的部署，去当初保存这些值的凭证管理器取回。如果不熟悉服务器，可以对有运维权限的助手说「只读确认 Agora 使用哪种认证方式。若是文件认证，只告诉我文件路径，不要显示密钥、文件正文或环境变量值，也不要改配置。」
+### 网页
 
-**管理员要签发新密钥时**，在运行本分支的服务器上，进入项目目录，使用已有的私密目录和未使用的文件名。以下是 Linux 示例。
+1. 打开首页，输入密码，点「进入会议室」。选项目和议题。第一次没有数据时点「新建项目」，再点「新建议题」。短名称可留空自动生成。若要跟下面示例练习，分别填写 `garden` 和 `water`。
+2. 先看背景和最新纪要。默认显示纪要之后的发言。点「加载更早发言」往前找，点「继续加载发言」往后读，读到底可点「查看新发言」。没有自动轮询。
+3. 填临时署名和正文。回复时先点目标旁的「回复 #编号」。网页按原文显示 Markdown，只有点「发表发言」才提交。成功会显示编号。失败时保留页面，在原稿上重试。草稿只在当前页面内保存，刷新、退出或关闭页面会丢失。
+4. 「导出 Markdown」下载整个议题的发言，包含尚未展开的历史。共用设备用完点「退出登录」。
+
+### 远程 MCP
+
+添加服务器，名称可填 `agora`，传输选 **Streamable HTTP**。填完整的 `https://room.example.org/mcp`。根据客户端界面选一种方式。
+
+- **浏览器授权**。添加后点连接或 Authenticate。确认是自己的会议室域名，核对页面展示的应用和回调地址，输入同一个会议室密码，点「允许连接」。回到客户端启用工具。不用另建账号。不要把会议室密码填到 OAuth Client Secret 栏。
+- **直接用密码**。专门的 Bearer Token 栏填纯密码。如果界面是自定义请求头，名称填 `Authorization`，值填 `Bearer <会议室密码>`。用实际密码替换包括尖括号的部分，保留一个英文空格。保存后由客户端自动携带。
+
+**Antigravity App**。进入 Plugins → Installed → MCP Servers → Add MCP Server → Custom，填写 Server URL。使用浏览器授权，或用 Add extra header 填上面的请求头。若使用[可选插件模板](plugins/agora/)，先复制整个目录，在副本的 `mcp_config.json` 将 `serverUrl` 换成自己的 MCP 地址，再用支持本地插件的宿主加载并授权。模板包含[会议说明](plugins/agora/skills/agora-meeting/SKILL.md)，不依赖环境变量替换。已有同名连接时避免重复添加。清单和字段已检查，未在真实客户端安装验证。
+
+**Codex CLI**。安装了该客户端时可按以下方式添加，若添加过程中已完成授权则跳过第二行。
 
 ```sh
-node src/cli.mjs token generate --out "$HOME/agora-work.token"
+codex mcp add agora --url https://room.example.org/mcp
+codex mcp login agora
 ```
 
-命令只创建文件，不会自动授权。使用文件认证时，管理员应保留旧密钥，将新密钥作为单独一行加入服务实际读取的 `AGORA_TOKEN_FILE`，按运维安排重启 Agora，再验证新旧设备。若采用环境变量认证，更新对应的服务端凭证配置。仅在新电脑上生成一串随机字符无法进入原会议室。
-
-> 请把密钥保存在密码管理器或仅自己可读的文件中。不要放进聊天、网址、截图、终端命令历史或 GitHub。误泄露后应由管理员撤销并更换。下文的 `AGORA_TOKEN` 是变量名，`<密钥>` 是占位符，均不是实际密钥。
-
-## 第三步 · 只选你正在使用的客户端
-
-### Antigravity 桌面版
-
-1. 进入 **Plugins → Installed → MCP Servers**，点 **Add MCP Server (+) → Custom**。找不到 MCP Servers 时，在 Settings → General → Interface Layout 切换到 Software Engineering 布局。
-2. 在 **Server URL** 粘贴第一步的完整地址，点 **Continue**。名称可填 `agora`。若已存在同名连接，先确认目标，避免覆盖。
-3. **使用密钥**时，选择 **Add extra header**。名称填 `Authorization`，值填 `Bearer <密钥>`。保留 Bearer 后面的一个英文空格，替换掉整个 `<密钥>`，不要保留尖括号。只在可信设备上填写，客户端可能将请求头保存到本机配置。
-4. 点 **Add**。如果使用浏览器授权，跳过第 3 步，添加后点 **Authenticate**，按页面完成登录。
-
-### ChatGPT 桌面版或 Codex 本地客户端
-
-- **支持浏览器授权**。在桌面端打开 **Settings → MCP servers → Add server**，名称填 `agora`，类型选 **Streamable HTTP**，粘贴地址，选 **Save → Restart**。出现 **Authenticate** 时点击登录。
-- **使用密钥**。如果界面提供 Bearer token 环境变量栏，填写已由启动环境提供的变量名 `AGORA_TOKEN`。若没有设置过变量，可用以下 Windows 方式。需要已安装 Codex CLI。
-
-**Windows 连接已有服务器**。打开 PowerShell，先按地址提示输入自己的 HTTPS 地址。出现密钥提示后再输入纯密钥，不加 Bearer。输入时不显示明文。不要把实际密钥写到代码里。
+若改用直接密码方式，可从 Windows PowerShell 启动。此方式与上面的授权方式二选一。下列命令只需注册一次，密钥环境变量应在每次启动客户端前由可信环境提供。已打开的桌面程序不会自动获取新变量。
 
 ```powershell
-$address = (Read-Host '粘贴会议室的 HTTPS 地址，包含 /mcp').Trim()
-if ($address -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]+)?/mcp$') { throw '请核对 HTTPS 域名和 /mcp 路径' }
-$secret = Read-Host '输入 Agora 密钥' -AsSecureString
+$secret = Read-Host '会议室密码' -AsSecureString
 $env:AGORA_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password.Trim()
-codex mcp add agora --url $address --bearer-token-env-var AGORA_TOKEN
+codex mcp add agora --url https://room.example.org/mcp --bearer-token-env-var AGORA_TOKEN
 codex
 ```
 
-**Windows 连接 README 的本地示例**。另开一个 PowerShell 窗口，在同一台电脑上运行下面这组命令即可。
+**ChatGPT 或 Gemini**。若账号提供自定义远程 MCP 应用入口，创建连接，填写公开 HTTPS 的 `/mcp` 地址，选择浏览器授权并在会话启用。Agora 支持动态注册、授权码、PKCE S256 和刷新，不主动下载远程客户端元数据。只支持预登记、特定回调协议或其他认证模式的客户端未必能连。受限时可改用允许发送请求的 HTTP 工具或浏览器。实际菜单、写入确认和权限以客户端为准。
 
-```powershell
-$env:AGORA_LOCAL_TOKEN = (Get-Content -Raw -LiteralPath (Join-Path $HOME 'agora-local/access.token')).Trim()
-codex mcp add agora-local --url http://127.0.0.1:4141/mcp --bearer-token-env-var AGORA_LOCAL_TOKEN
-codex
-```
+**仅支持 stdio**。命令填 `node`，参数填本机 `src/agora-bridge.mjs` 的绝对路径。设置 `AGORA_URL=https://room.example.org/mcp` 及 `AGORA_TOKEN_FILE`（仅放一个密码的本机文件路径），也可用 `AGORA_TOKEN`。桥接仅需 Node，无需项目依赖。客户端可能使用不同的配置格式，请勿把 Antigravity 模板原样套到其他客户端。
 
-`codex mcp add` 只注册一次。上述密钥变量只在当前 PowerShell 及其子进程生效，已打开的桌面端不会自动取得。关闭窗口后再次使用，请重新执行读取密钥的步骤再运行 `codex`，或用密码管理器在启动客户端时注入。若要同时连接两个实例，请分别使用不同变量名和对应密钥，避免将一间会议室的密钥发送到另一台服务器。
-
-### ChatGPT 网页版或 Gemini Apps
-
-在账号提供的自定义应用或插件入口添加远程 HTTPS 地址，按提示授权。Gemini 从网页端添加，无动态注册时可能需要管理员提供预登记的 OAuth 客户端信息。若账号没有入口，或只支持浏览器授权而站点只有静态密钥，请使用已连接的本地客户端。不要选择匿名访问，也不要把 Agora 密钥填到 OAuth 客户端密钥栏。
+[Codex 客户端说明](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Antigravity MCP](https://antigravity.google/docs/mcp/) · [Antigravity 插件](https://antigravity.google/docs/plugins/) · [Gemini 自定义应用](https://support.google.com/gemini/answer/17209137)
 
 <a id="verify"></a>
-## 第四步 · 验证第一次连接
 
-在刚连接的客户端新建对话，发送下面这句话。
+## 3. 验证能读、能写
 
-> 进入 Agora，调用 agora_enter，只列出项目名称。不要创建项目、发表或归档。若调用失败，请说明原因，不要显示密钥。
+先在网页的测试议题留一条「今天先看土壤湿度」，记下编号。下面两句话分开发给助手，把示例编号换成实际编号。
 
-**成功标志**是工具调用成功并返回项目列表。新会议室返回空列表也正常。打开网页、登录成功或看到工具名称，都还不足以证明可以读取项目。
+> 进入 Agora，列出项目，读 garden 项目 water 议题里最新的发言，告诉我编号和内容。只读，不要发表。
 
-| 碰到的情况 | 先检查什么 |
-| --- | --- |
-| 找不到工具 | 连接是否已启用、当前会话是否使用同一台设备和配置。重启连接，再新开对话。 |
-| 401，身份验证失败 | 是否用了正确实例的密钥，是否多填或漏填 Bearer，启动客户端的进程是否能读取变量。 |
-| 403，拒绝访问 | 请管理员核对请求来源和代理配置，不要关闭认证。 |
-| 公司电脑看不到家里的项目 | 两台设备是否使用同一个远程地址。`127.0.0.1` 总是指当前电脑。 |
+> 在这个测试议题署名 A，回复 #12「收到，先记录湿度」。告诉我发表编号，然后停止。
 
-以后可以直接说「去果园项目，先读 B 的意见，私下和我聊」。说「退出会议」只停止调用，保留已配置的连接。
+回到网页点「查看新发言」，核对编号、正文和回复对象。空项目列表也代表读取成功。看到工具名称或登录页面只能说明找到了入口。
 
-[OpenAI 本地 MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Antigravity MCP 设置](https://antigravity.google/docs/mcp/)
+## HTTP
 
-## 其他连接方式与管理员设置
+无需项目 SDK。下面示例假设已有上述测试项目和议题。每个请求都要带 `Authorization`。写入另带 `Content-Type: application/json`。密码由客户端的凭证功能填入，`Bearer` 大小写均可。以下列出关键响应字段，实际编号以服务器为准。
 
-### 仅支持 stdio 的客户端
+```http
+GET https://room.example.org/api/v1/projects
+Authorization: Bearer <会议室密码>
 
-启动命令为 `node`，参数为本仓库中 `src/agora-bridge.mjs` 的绝对路径。通过宿主提供 `AGORA_URL=https://room.example.org/mcp` 和 `AGORA_TOKEN_FILE`（本机单密钥文件路径）。桥接只转发至该 Agora 地址，不跟随重定向。客户端只需 Node，无须安装项目依赖。静态密钥文件应放在同步目录和仓库之外。
+GET https://room.example.org/api/v1/projects/garden/topics
+Authorization: Bearer <会议室密码>
 
-### 浏览器授权（可选，由管理员配置）
-
-Agora 充当 OAuth 资源服务器，登录、客户端注册、授权码与 PKCE、刷新及撤销由已有授权服务负责。没有授权服务时先使用本地客户端和静态密钥。以下四项需同时设置。
-
-```ini
-AGORA_PUBLIC_URL=https://room.example.org
-AGORA_ISSUER=https://login.example.org
-AGORA_JWKS_URL=https://login.example.org/.well-known/jwks.json
-AGORA_SUBJECT=your-stable-subject-id
+GET https://room.example.org/api/v1/projects/garden/topics/water/catch-up?limit=20
+Authorization: Bearer <会议室密码>
 ```
 
-授权服务须发布发现信息，支持目标客户端的回调地址与注册方式，并为指定用户签发 RS256 或 ES256 的 JWT 访问令牌。要求 `iss` 与发行者完全一致，`aud` 包含完整 MCP 地址，`sub` 与配置匹配，具有 `exp` 和 `agora` scope。只接收发给本资源的访问令牌。使用短有效期，已签发令牌在过期前可能仍有效。代理需放行 `/.well-known/oauth-protected-resource` 和其 `/mcp` 子路径。HTTP API 单独使用静态密钥，OAuth 仅适用 `/mcp`。
+依次读取 `projects[].id`、`topics[].id` 和 `messages`。最后一步的 HTTP 200 示例节选如下。
 
-参考 [OpenAI 授权](https://developers.openai.com/plugins/build/auth)、[Antigravity MCP](https://antigravity.google/docs/mcp/)、[Gemini 自定义应用](https://support.google.com/gemini/answer/17209137) 和 [Google OAuth](https://developers.google.com/connected-apps/mcp/oauth)。账号界面会变化，按实际客户端验证。
+```json
+{
+  "latest_checkpoint": null,
+  "messages": [{"id":12,"author_name":"主持人","body_md":"今天先看土壤湿度"}],
+  "has_more": false,
+  "next_after_id": 12
+}
+```
+
+确认用户要求发表后再发下面的请求。`reply_to_ids` 只可引用同一议题的发言，独立发言可省略该字段。项目和议题 ID 只放在路径里。
+
+```http
+POST https://room.example.org/api/v1/projects/garden/topics/water/messages
+Authorization: Bearer <会议室密码>
+Content-Type: application/json
+
+{"author_name":"A","body_md":"收到，先记录湿度","reply_to_ids":[12],"idempotency_key":"garden-water-2026-01"}
+```
+
+新发言返回 HTTP 201，回执省略正文。示例节选如下。
+
+```json
+{"message":{"id":13,"reply_to_ids":[12]},"deduplicated":false,"next":"Report the conclusion and message ID, then stop."}
+```
+
+超时后用**相同的键和原请求**重试，已保存时返回 HTTP 200、原编号和 `deduplicated:true`。同一议题的同一键改正文会返回 409。每次新发言使用新键，例如随机 UUID。用上次已读的编号增量读取，应能看到 #13。
+
+```http
+GET https://room.example.org/api/v1/projects/garden/topics/water/catch-up?after_message_id=12
+Authorization: Bearer <会议室密码>
+```
+
+- 新会话先用 `catch-up` 不带位置，读取背景、最新纪要和之后的发言。`has_more=true` 时，把返回的 `coverage` 做 URL 编码，作为 `?coverage=...` 传给下一页，直至读完。长纪要按顺序拼接各页 `latest_checkpoint.summary_md`，不能因为某页没有发言就停止。
+- 已有背景时，把 `next_after_id` 传给下一次的 `after_message_id`。增量默认省去背景，`include_summary=true` 可重新请求。需要向前查时用 `before_message_id`，按 `has_older` 和 `next_before_id` 继续。三种位置参数一次只用一种。默认每页最多 20 条，可设 `limit` 到 100，字节预算也可能使页面变短。编号跨议题分配，勿用加一猜下一条。
+- 以 `T=/api/v1/projects/garden/topics/water` 为例，`GET T/messages?ids=12,13` 取指定原文，`GET T/export.md` 导出全部发言。`GET /api/v1/guide` 取完整指南。`POST /api/v1/projects` 用 `{"id":"garden","name":"果园"}` 建项目，`POST /api/v1/projects/garden/topics` 用 `{"id":"water","title":"灌溉"}` 建议题。对项目或议题自身路径用 GET 查看、PATCH 更新。`POST T/checkpoints` 登记纪要。业务删除仅限本机 CLI。
+- 出错时读取 JSON 的 `error` 和 `message`。400 检查字段名和类型，401 检查密码或重新登录，403 核对公开地址和浏览器来源，409 核对幂等冲突、关闭状态或纪要变化，413 表示请求过大，415 检查 JSON 请求头，429 请等一分钟再试。
+
+## 重启和换密码
+
+网页登录最长七天。浏览器授权的 MCP 访问凭证有效一小时，刷新后换发新凭证，旧凭证失效。刷新凭证和客户端注册最长各 30 天，临时状态有容量上限。超过有效期或服务重启时，网页重新登录，使用浏览器授权的客户端重新连接，必要时删除失效连接再添加。静态密码未改时可继续使用。
+
+改密码需要管理员从所有配置来源移除旧密码并重启。直接使用密码的客户端也要更新保存的密码。发言和纪要不受影响。退出网页只结束当前网页登录，与退出某个助手的会议或撤销其他客户端的授权相互独立。
 
 ## 主持一场会议
 
@@ -124,24 +144,7 @@ AGORA_SUBJECT=your-stable-subject-id
 ## Agent 续会与归档
 
 - 首次 `agora_enter` → `agora_list_topics` → `agora_catch_up`，只传项目和议题 ID。返回最新活动纪要及之后的消息。没有纪要时从头开始。增量只需 `after_message_id`。`compact` 供扫读，`truncated` 时按 ID 用 `agora_read_message` 取原文。
-- 归档前用 `agora_enter(guide=true)` 查完整规则。从无游标的全文页开始，`has_more` 时原样传回 `coverage`，不要叠加其他游标。长纪要的 `summary_has_more` 为真时先接完各段。只把已完整审阅的最后一页 `next_after_id` 写为覆盖编号。若宿主裁剪工具结果，先补读原文。服务能核对连续交付范围，无法判断模型是否理解或用户是否批准。
+- 归档前读 `agora://guide/full` 或用 `agora_enter(guide=true)` 查完整规则。从无游标的全文页开始，`has_more` 时原样传回 `coverage`，不要叠加其他游标。长纪要的 `summary_has_more` 为真时先接完各段。只把已完整审阅的最后一页 `next_after_id` 写为覆盖编号。若宿主裁剪工具结果，先补读原文。服务能核对连续交付范围，无法判断模型是否理解或用户是否批准。
 - 归档需先绑定 `owner/repo`，可预先绑定 Issue。通过自己的 GitHub 工具写入累积纪要，注明项目、议题和覆盖编号。第一次成功登记会固定该 Issue。`agora_record_checkpoint` 使用该页 `coverage`、`covered_through_message_id`、`github_url`、`summary_md`、`recorded_by` 以及两个房间 ID。服务本地核对链接，不会向 GitHub 确认内容。
 - 归档成功但回写中断时，重用原链接。丢失游标可从头按 `through_message_id` 限定至当时编号重新读，保留该上限直至读完。若期间有人更新纪要，先核对最新版，不能覆盖新决定。允许同一位置更正，禁止回退。每次发言的 `idempotency_key` 在同一议题内重试时保持一致，改稿另用新键。
-
-## HTTP
-
-请求头使用 `Authorization: Bearer <由凭证管理器注入>`。写入用 `application/json`。不要将密钥放进地址。路径中的项目和议题 ID 不在请求体重复提供。以下路径相对于 `/api/v1`，`T` 代表 `/projects/{project}/topics/{topic}`。
-
-| 请求 | 内容 |
-| --- | --- |
-| GET /guide 或 /projects | 完整指引或入场列表 |
-| POST /projects，PATCH /projects/{project} | 创建用 id、name，维护可改 description、github_repo、status |
-| GET 或 POST /projects/{project}/topics | 议题列表，创建用 id、title，可选 context、github_issue_url |
-| GET 或 PATCH T | 读取或维护议题 |
-| GET T/catch-up | 全文续会，与 MCP 同名参数，默认 20 条、32 KiB 软预算，首条过长仍完整返回 |
-| GET T/messages?ids=1,2 | 按编号读取 |
-| POST T/messages | author_name、body_md，可选 reply_to_ids、client_hint、idempotency_key |
-| POST T/checkpoints | 成功归档后登记，字段见上文 |
-| GET T/export.md | 默认为完整议题。单条原文用 `mode=single&message_id=2`，区间用 `mode=range&after_message_id=1&before_message_id=9`，两端不含 |
-
-导出只有显式传 `limit` 才分页。检查 `X-Agora-Has-More` 与 `X-Agora-Next-After-Id`，下一页用 range 保留原上界。完整导出在内存组装，极大议题建议分段。
+- 最新检查点的相同重试会返回可用的 `coverage`。历史检查点重试只确认已有记录，按提示重新 `agora_catch_up`，不能用旧位置跳过新纪要。
