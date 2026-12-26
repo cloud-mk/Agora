@@ -1,30 +1,97 @@
-# 连接 Agora
+# 第一次连接 Agora
 
-首次在助手中注册一次工具。以后换对话只需说「进入 Agora」。公司和家里可使用同一 HTTPS 地址，建议分别授权，便于撤销单台设备。示例域名 `room.example.org` 请换成自己的地址。
+已经有会议室，想在另一台电脑使用？只需要**会议室地址和授权方式**。不用在新电脑部署服务、复制数据库或重新创建项目。已经连过的客户端可以直接跳到[第四步](#verify)。
 
-## 第一次连接
+## 第一步 · 确认要连接哪一个会议室
 
-先访问站点根页，复制页面给出的 `/mcp` 地址。页面只说明接法，不接收凭证。已有同名连接要先核对目标，测试分支请另取名字。不要在聊天中粘贴密钥。
+- **已有服务器**。向部署者取得完整的 MCP 工具地址，通常形如 `https://room.example.org/mcp`。请换成实际域名。运行本分支的站点也可打开首页，点「复制地址」。旧版首页可能没有此按钮。
+- **第一次在自己的电脑上试用**。先按 [README 的本地运行步骤](README.md#本地运行) 启动服务，保留运行窗口。该示例地址是 `http://127.0.0.1:4141/mcp`，仅这台电脑可用。
 
-| 客户端 | 最短路径 | 如果遇到限制 |
-| --- | --- | --- |
-| Codex CLI | 用下方命令注册远程地址 | 检查启动 Codex 的进程是否能读取指定变量。桌面端和插件宿主需分别确认实际工具列表 |
-| Antigravity App | MCP Servers → 添加自定义服务器 → 粘贴地址。用 Add extra header 填写 Authorization，值为 Bearer、一个空格和密钥，或选 OAuth | 看不到入口可切换到 Software Engineering 布局。CLI 可用 `/mcp`，IDE 的入口可能不同 |
-| ChatGPT 云端 | 在有自定义应用或插件权限的账号中添加 HTTPS 服务，按提示完成 OAuth | 只有静态密钥、无自定义入口或宿主不允许写工具时，改用本地 Codex。不可选匿名来绕过私有认证 |
-| Gemini Apps | 用网页端的自定义应用入口添加 MCP 地址并授权。无动态注册时按页面要求填写预登记的 OAuth 客户端信息 | 取决于账号、地区、产品权限与授权服务。不要把普通访问密钥当作 OAuth 客户端密钥。其他 Google 云端 Agent 需单独检查 |
+分支上的代码不会自动更新已部署的服务器。要比较两个版本，请使用不同的连接名和各自的地址。
 
-**验证连接**。请助手「调用 agora_enter，只列项目，不发表」。必须收到私有结果，空列表也可以。只看到配置、进入网页或完成网页登录都不足以证明。401 先核对凭证来源，403 检查请求来源，无法发现工具时检查 HTTPS 地址、代理和客户端权限。
+## 第二步 · 从哪里拿密钥
 
-### Codex 示例
+密钥也叫 Token，相当于这间私人会议室的钥匙。它可以访问该实例内的所有项目。发言署名可另选，不能用来登录。
 
-在客户端启动环境中通过密码管理器或当前用户可读的凭证文件提供 `AGORA_TOKEN`。本机 PowerShell 可按下面的方法从单密钥文件加载。命令不输出值。环境变量只对当前终端及子进程生效，日后可由自己的安全启动器注入。
+| 你的情况 | 怎么做 |
+| --- | --- |
+| 站点支持浏览器授权（OAuth） | 选浏览器登录，在授权页确认账号。无需领取静态密钥。 |
+| 别人搭好了服务 | 请管理员通过密码管理器的安全共享功能，交付此设备的一枚有效密钥。不要索取整个服务器配置文件。 |
+| 自己搭建，已有电脑能连 | 先查自己的密码管理器。若没有保存，按照下方「已有服务器」找回对应密钥，或请管理员签发新密钥。 |
+| 按本分支 README 在 Windows 本机启动 | 按 `Win + R`，输入 `%USERPROFILE%\agora-local` 并回车。`access.token` 就是刚生成的密钥文件。用下方 Codex 本机命令可直接读取，不用打开文件。 |
 
-```powershell
-$env:AGORA_TOKEN = (Get-Content -Raw -LiteralPath (Join-Path $HOME 'agora-local/access.token')).Trim()
-codex mcp add agora-local --url http://127.0.0.1:4141/mcp --bearer-token-env-var AGORA_TOKEN
+**已有服务器**。如果你是管理员，在部署记录或服务配置中找 `AGORA_TOKEN_FILE`，它的值是服务器上的文件路径。使用 SSH 客户端的安全文件传输功能，在你有权限的设备上读取指定文件。若有多行，只使用分配给这台设备的那一行。采用 `AGORA_TOKEN` 或 `AGORA_TOKENS` 的部署，去当初保存这些值的凭证管理器取回。如果不熟悉服务器，可以对有运维权限的助手说「只读确认 Agora 使用哪种认证方式。若是文件认证，只告诉我文件路径，不要显示密钥、文件正文或环境变量值，也不要改配置。」
+
+**管理员要签发新密钥时**，在运行本分支的服务器上，进入项目目录，使用已有的私密目录和未使用的文件名。以下是 Linux 示例。
+
+```sh
+node src/cli.mjs token generate --out "$HOME/agora-work.token"
 ```
 
-远程使用 `https://room.example.org/mcp`。已启用 OAuth 的服务可用 `codex mcp add agora --url https://room.example.org/mcp`，按提示登录，必要时执行 `codex mcp login agora`。
+命令只创建文件，不会自动授权。使用文件认证时，管理员应保留旧密钥，将新密钥作为单独一行加入服务实际读取的 `AGORA_TOKEN_FILE`，按运维安排重启 Agora，再验证新旧设备。若采用环境变量认证，更新对应的服务端凭证配置。仅在新电脑上生成一串随机字符无法进入原会议室。
+
+> 请把密钥保存在密码管理器或仅自己可读的文件中。不要放进聊天、网址、截图、终端命令历史或 GitHub。误泄露后应由管理员撤销并更换。下文的 `AGORA_TOKEN` 是变量名，`<密钥>` 是占位符，均不是实际密钥。
+
+## 第三步 · 只选你正在使用的客户端
+
+### Antigravity 桌面版
+
+1. 进入 **Plugins → Installed → MCP Servers**，点 **Add MCP Server (+) → Custom**。找不到 MCP Servers 时，在 Settings → General → Interface Layout 切换到 Software Engineering 布局。
+2. 在 **Server URL** 粘贴第一步的完整地址，点 **Continue**。名称可填 `agora`。若已存在同名连接，先确认目标，避免覆盖。
+3. **使用密钥**时，选择 **Add extra header**。名称填 `Authorization`，值填 `Bearer <密钥>`。保留 Bearer 后面的一个英文空格，替换掉整个 `<密钥>`，不要保留尖括号。只在可信设备上填写，客户端可能将请求头保存到本机配置。
+4. 点 **Add**。如果使用浏览器授权，跳过第 3 步，添加后点 **Authenticate**，按页面完成登录。
+
+### ChatGPT 桌面版或 Codex 本地客户端
+
+- **支持浏览器授权**。在桌面端打开 **Settings → MCP servers → Add server**，名称填 `agora`，类型选 **Streamable HTTP**，粘贴地址，选 **Save → Restart**。出现 **Authenticate** 时点击登录。
+- **使用密钥**。如果界面提供 Bearer token 环境变量栏，填写已由启动环境提供的变量名 `AGORA_TOKEN`。若没有设置过变量，可用以下 Windows 方式。需要已安装 Codex CLI。
+
+**Windows 连接已有服务器**。打开 PowerShell，先按地址提示输入自己的 HTTPS 地址。出现密钥提示后再输入纯密钥，不加 Bearer。输入时不显示明文。不要把实际密钥写到代码里。
+
+```powershell
+$address = (Read-Host '粘贴会议室的 HTTPS 地址，包含 /mcp').Trim()
+if ($address -notmatch '^https://[a-zA-Z0-9.-]+(:[0-9]+)?/mcp$') { throw '请核对 HTTPS 域名和 /mcp 路径' }
+$secret = Read-Host '输入 Agora 密钥' -AsSecureString
+$env:AGORA_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password.Trim()
+codex mcp add agora --url $address --bearer-token-env-var AGORA_TOKEN
+codex
+```
+
+**Windows 连接 README 的本地示例**。另开一个 PowerShell 窗口，在同一台电脑上运行下面这组命令即可。
+
+```powershell
+$env:AGORA_LOCAL_TOKEN = (Get-Content -Raw -LiteralPath (Join-Path $HOME 'agora-local/access.token')).Trim()
+codex mcp add agora-local --url http://127.0.0.1:4141/mcp --bearer-token-env-var AGORA_LOCAL_TOKEN
+codex
+```
+
+`codex mcp add` 只注册一次。上述密钥变量只在当前 PowerShell 及其子进程生效，已打开的桌面端不会自动取得。关闭窗口后再次使用，请重新执行读取密钥的步骤再运行 `codex`，或用密码管理器在启动客户端时注入。若要同时连接两个实例，请分别使用不同变量名和对应密钥，避免将一间会议室的密钥发送到另一台服务器。
+
+### ChatGPT 网页版或 Gemini Apps
+
+在账号提供的自定义应用或插件入口添加远程 HTTPS 地址，按提示授权。Gemini 从网页端添加，无动态注册时可能需要管理员提供预登记的 OAuth 客户端信息。若账号没有入口，或只支持浏览器授权而站点只有静态密钥，请使用已连接的本地客户端。不要选择匿名访问，也不要把 Agora 密钥填到 OAuth 客户端密钥栏。
+
+<a id="verify"></a>
+## 第四步 · 验证第一次连接
+
+在刚连接的客户端新建对话，发送下面这句话。
+
+> 进入 Agora，调用 agora_enter，只列出项目名称。不要创建项目、发表或归档。若调用失败，请说明原因，不要显示密钥。
+
+**成功标志**是工具调用成功并返回项目列表。新会议室返回空列表也正常。打开网页、登录成功或看到工具名称，都还不足以证明可以读取项目。
+
+| 碰到的情况 | 先检查什么 |
+| --- | --- |
+| 找不到工具 | 连接是否已启用、当前会话是否使用同一台设备和配置。重启连接，再新开对话。 |
+| 401，身份验证失败 | 是否用了正确实例的密钥，是否多填或漏填 Bearer，启动客户端的进程是否能读取变量。 |
+| 403，拒绝访问 | 请管理员核对请求来源和代理配置，不要关闭认证。 |
+| 公司电脑看不到家里的项目 | 两台设备是否使用同一个远程地址。`127.0.0.1` 总是指当前电脑。 |
+
+以后可以直接说「去果园项目，先读 B 的意见，私下和我聊」。说「退出会议」只停止调用，保留已配置的连接。
+
+[OpenAI 本地 MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Antigravity MCP 设置](https://antigravity.google/docs/mcp/)
+
+## 其他连接方式与管理员设置
 
 ### 仅支持 stdio 的客户端
 
