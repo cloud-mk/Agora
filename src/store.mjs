@@ -708,9 +708,9 @@ export function openStore(dbPath) {
     for (const row of rows) {
       const item = formatMessageRow(row, mode === 'compact');
       const bytes = Buffer.byteLength(JSON.stringify(item));
-      // Only a full chain can deliver its summary separately; explicit paging must advance.
+      // Initial/summary-fragment pages may stand alone; message continuation must advance.
       if (result.messages.length === limit || result.messages.length === MAX_LIMIT ||
-          (((fullChain && summaryBytes) || result.messages.length) && bytes > remaining)) {
+          (((fullChain && (initial || offset > 0) && summaryBytes) || result.messages.length) && bytes > remaining)) {
         result[reverse ? 'has_older' : 'has_more'] = true;
         break;
       }

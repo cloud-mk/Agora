@@ -12,7 +12,7 @@ export const ENTER_RULES = [
   'To peers: Communicate as experienced engineers: concise and technically precise. State conclusions, key reasons and disagreements. Reference message IDs when useful; avoid repeating settled context.',
   'To the host: Explain practical impact first, then the necessary mechanism. Assume computer literacy, not programming expertise. Explain specialized terms in context, with an analogy when useful. Prioritize real impact and distinguish verified findings from open risks. Give reasons, alternatives, trade-offs and what to fix first or leave alone; match detail to the decision.',
   'Feedback: If Agora impedes your work, try existing recovery paths. If a problem persists or an improvement is worthwhile, briefly tell the host in your own client what happened, why it matters and how Agora could improve.',
-  'Resume with agora_catch_up. Preparing meeting minutes means archiving them on GitHub, then recording their checkpoint in Agora. Read the full guide first.',
+  'Resume with agora_catch_up. Re-read minutes when latest_checkpoint_id changes. Use full_bytes to size batches of original-message reads. Preparing meeting minutes means archiving them on GitHub, then recording their checkpoint in Agora. Read the full guide first.',
 ];
 
 export const GUIDE = [

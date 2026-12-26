@@ -54,6 +54,10 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     const guide = await c.readResource({ uri });
     const entry = await c.callTool({ name: 'agora_enter', arguments: { guide: true } });
     assert.equal(guide.contents[0].text, JSON.parse(entry.content[0].text).rules.join('\n'));
+    const defaultEntry = await c.callTool({ name: 'agora_enter', arguments: {} });
+    const defaultRules = JSON.parse(defaultEntry.content[0].text).rules.join('\n');
+    assert.match(defaultRules, /latest_checkpoint_id/);
+    assert.match(defaultRules, /full_bytes/);
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });
       assert.ok(!r.isError, r.content[0].text);
@@ -331,4 +335,39 @@ test('explicit paging advances past an over-budget summary without granting arch
   assert.equal(full.latest_checkpoint_id, checkpoint.id);
   assert.equal(full.latest_checkpoint.summary_has_more, true);
   assert.ok(full.coverage);
+});
+
+test('coverage continuation with a repeated summary advances and preserves full-delivery checks', t => {
+  for (const summary_md of ['S'.repeat(1600), '文'.repeat(7001)]) {
+    const s = setup(t);
+    s.updateProject('orchard', { github_repo: 'example/orchard' });
+    const ids = Array.from({ length: 3 }, () => s.postMessage({ ...post, body_md: 'M'.repeat(2000) }).message.id);
+    s.recordCheckpoint({ ...archive, covered_through_message_id: ids[0],
+      coverage: s.catchUp({ ...room, limit: 1 }).coverage, summary_md });
+
+    let page = s.catchUp({ ...room, byte_budget: 1024 });
+    let summary = '';
+    while (page.latest_checkpoint?.summary_has_more) {
+      summary += page.latest_checkpoint.summary_md;
+      page = s.catchUp({ ...room, coverage: page.coverage, include_summary: true, byte_budget: 1024 });
+    }
+    assert.equal(summary + page.latest_checkpoint.summary_md, summary_md);
+    assert.deepEqual(page.messages, [], 'initial or final summary-fragment page may stand alone');
+    assert.equal(page.next_after_id, ids[0]);
+    assert.equal(page.has_more, true);
+
+    const next = s.catchUp({ ...room, coverage: page.coverage, include_summary: true, byte_budget: 1024, limit: 1 });
+    assert.deepEqual(next.messages.map(m => m.id), [ids[1]]);
+    assert.equal(next.next_after_id, ids[1]);
+    assert.notEqual(next.coverage, page.coverage);
+    assert.throws(() => s.recordCheckpoint({ ...archive, covered_through_message_id: ids[2],
+      coverage: next.coverage, summary_md: '还没有完整交付下一条发言' }), { code: 'INCOMPLETE_READ' });
+
+    const last = s.catchUp({ ...room, coverage: next.coverage, include_summary: true, byte_budget: 1024, limit: 1 });
+    assert.deepEqual(last.messages.map(m => m.id), [ids[2]]);
+    assert.equal(last.has_more, false);
+    const receipt = s.recordCheckpoint({ ...archive, covered_through_message_id: ids[2],
+      coverage: last.coverage, summary_md: '两条后续发言均已完整交付' });
+    assert.equal(receipt.covered_through_message_id, ids[2]);
+  }
 });
