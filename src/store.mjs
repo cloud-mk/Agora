@@ -75,6 +75,10 @@ function parseGithubUrl(value, label = 'github_url') {
   if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') {
     throw new AgoraError('INVALID_INPUT', `${label} must use https://github.com/.`, 400);
   }
+  const segments = url.pathname.split('/').filter(Boolean);
+  if (segments.length < 2) {
+    throw new AgoraError('INVALID_INPUT', `${label} must point to a GitHub repository path (owner/repo/...).`, 400);
+  }
   return url;
 }
 
@@ -257,6 +261,17 @@ export function openStore(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_checkpoints_topic
       ON checkpoints(project_id, topic_id, id DESC);
+  `);
+
+  // Backward-compatible schema migration for existing V1 databases
+  const checkpointCols = db.prepare('PRAGMA table_info(checkpoints)').all();
+  if (!checkpointCols.some((c) => c.name === 'idempotency_key')) {
+    db.exec('ALTER TABLE checkpoints ADD COLUMN idempotency_key TEXT');
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_checkpoints_idempotency
+      ON checkpoints(project_id, topic_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
   `);
 
   function getProject(projectId) {
@@ -635,7 +650,7 @@ export function openStore(dbPath) {
     mode = 'full',
     limit = DEFAULT_LIMIT,
     byte_budget = DEFAULT_BYTE_BUDGET,
-    include_summary = true,
+    include_summary,
   }) {
     const project = getProject(project_id);
     const topic = getTopic(project_id, topic_id);
@@ -664,12 +679,16 @@ export function openStore(dbPath) {
     const cleanLimit = Math.min(MAX_LIMIT, Math.max(1, Number.isInteger(limit) ? limit : DEFAULT_LIMIT));
     const cleanBudget = Math.max(1024, Number.isInteger(byte_budget) ? byte_budget : DEFAULT_BYTE_BUDGET);
 
+    const hasExplicitCursor = after_message_id !== undefined || before_message_id !== undefined;
+    const shouldIncludeSummary =
+      include_summary === undefined ? !hasExplicitCursor : Boolean(include_summary);
+
     const latestCheckpoint = getLatestCheckpoint(project_id, topic_id);
     const isCompact = mode === 'compact';
 
     let remainingBudget = cleanBudget;
     let summaryExceedsBudget = false;
-    const summaryPayload = include_summary ? latestCheckpoint : null;
+    const summaryPayload = shouldIncludeSummary ? latestCheckpoint : null;
     if (summaryPayload) {
       const summaryBytes = Buffer.byteLength(summaryPayload.summary_md, 'utf8');
       if (summaryBytes > remainingBudget) {
@@ -780,7 +799,7 @@ export function openStore(dbPath) {
       }
     }
 
-    const meta = include_summary
+    const meta = shouldIncludeSummary
       ? {
           project: {
             id: project.id,
@@ -802,12 +821,24 @@ export function openStore(dbPath) {
           topic: { id: topic.id, github_issue_url: topic.github_issue_url },
         };
 
+    const cursorAfterId =
+      summaryExceedsBudget && nextAfterId !== null
+        ? nextAfterId
+        : messages.length > 0
+          ? messages[messages.length - 1].id
+          : after_message_id !== undefined
+            ? after_message_id
+            : latestCheckpoint
+              ? latestCheckpoint.covered_through_message_id
+              : 0;
+
     return {
       protocol_notice: PROTOCOL_NOTICE,
       ...meta,
       latest_checkpoint: summaryPayload,
       summary_exceeds_budget: summaryExceedsBudget,
       messages,
+      cursor_after_id: cursorAfterId,
       has_more: hasMore,
       next_after_id: nextAfterId,
       has_older: hasOlder,
@@ -822,6 +853,7 @@ export function openStore(dbPath) {
     github_url,
     summary_md,
     recorded_by,
+    idempotency_key = null,
   }) {
     const project = getProject(project_id);
     const topic = getTopic(project_id, topic_id);
@@ -836,6 +868,25 @@ export function openStore(dbPath) {
       throw new AgoraError('INVALID_INPUT', 'summary_md must be a non-empty string.', 400);
     }
     const recorder = validateNonEmptyString(recorded_by, 'recorded_by', 80);
+    const idemKey = normalizeOptionalString(idempotency_key) ?? null;
+    if (idemKey && idemKey.length > 128) {
+      throw new AgoraError('INVALID_INPUT', 'idempotency_key max length is 128.', 400);
+    }
+
+    if (idemKey) {
+      const existing = db
+        .prepare(
+          `SELECT * FROM checkpoints
+           WHERE project_id = ? AND topic_id = ? AND idempotency_key = ?`,
+        )
+        .get(project_id, topic_id, idemKey);
+      if (existing) {
+        return {
+          ...formatCheckpointReceipt(existing),
+          deduplicated: true,
+        };
+      }
+    }
 
     const targetMsg = db
       .prepare('SELECT id FROM messages WHERE project_id = ? AND topic_id = ? AND id = ?')
@@ -848,6 +899,7 @@ export function openStore(dbPath) {
       );
     }
 
+    const validUrl = validateCheckpointGithubUrl(github_url, project, topic);
     const latest = getLatestCheckpoint(project_id, topic_id);
     if (latest && covered_through_message_id < latest.covered_through_message_id) {
       throw new AgoraError(
@@ -857,23 +909,65 @@ export function openStore(dbPath) {
       );
     }
 
-    const validUrl = validateCheckpointGithubUrl(github_url, project, topic);
+    // Natural retry safety: identical retry against the latest checkpoint returns deduplicated receipt.
+    if (
+      latest &&
+      latest.covered_through_message_id === covered_through_message_id &&
+      latest.github_url === validUrl &&
+      latest.summary_md === summary_md
+    ) {
+      return {
+        ...formatCheckpointReceipt(latest),
+        deduplicated: true,
+      };
+    }
+
     const ts = nowMs();
-    const res = db
-      .prepare(
-        `INSERT INTO checkpoints (project_id, topic_id, covered_through_message_id, github_url, summary_md, recorded_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(project_id, topic_id, covered_through_message_id, validUrl, summary_md, recorder, ts);
-    db.prepare('UPDATE topics SET updated_at = ? WHERE project_id = ? AND id = ?').run(
-      ts,
-      project_id,
-      topic_id,
-    );
-    const created = db
-      .prepare('SELECT * FROM checkpoints WHERE id = ?')
-      .get(Number(res.lastInsertRowid));
-    return formatCheckpointReceipt(created);
+    try {
+      const res = db
+        .prepare(
+          `INSERT INTO checkpoints (project_id, topic_id, covered_through_message_id, github_url, summary_md, recorded_by, idempotency_key, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          project_id,
+          topic_id,
+          covered_through_message_id,
+          validUrl,
+          summary_md,
+          recorder,
+          idemKey,
+          ts,
+        );
+      db.prepare('UPDATE topics SET updated_at = ? WHERE project_id = ? AND id = ?').run(
+        ts,
+        project_id,
+        topic_id,
+      );
+      const created = db
+        .prepare('SELECT * FROM checkpoints WHERE id = ?')
+        .get(Number(res.lastInsertRowid));
+      return {
+        ...formatCheckpointReceipt(created),
+        deduplicated: false,
+      };
+    } catch (err) {
+      if (idemKey && String(err.message).includes('UNIQUE constraint failed')) {
+        const existing = db
+          .prepare(
+            `SELECT * FROM checkpoints
+             WHERE project_id = ? AND topic_id = ? AND idempotency_key = ?`,
+          )
+          .get(project_id, topic_id, idemKey);
+        if (existing) {
+          return {
+            ...formatCheckpointReceipt(existing),
+            deduplicated: true,
+          };
+        }
+      }
+      throw err;
+    }
   }
 
   function exportMarkdown({
@@ -943,6 +1037,7 @@ export function openStore(dbPath) {
     const parts = [];
     if (mode !== 'single') {
       parts.push(`# ${project.name} / ${topic.title} (${project_id}/${topic_id})`);
+      if (project.github_repo) parts.push(`Repository: ${project.github_repo}`);
       if (topic.github_issue_url) parts.push(`GitHub: ${topic.github_issue_url}`);
       parts.push('');
     }

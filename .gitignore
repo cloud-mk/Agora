@@ -1,9 +1,13 @@
 data/
 backup/
-tmp-smoke/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.db
 .env
-*.token
+.env.*
+token
+*.log
 node_modules/
+.DS_Store
+Thumbs.db

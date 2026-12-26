@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "meeting-room": {
+      "url": "${AGORA_MCP_URL}",
+      "variables": [
+        {
+          "name": "AGORA_MCP_URL",
+          "title": "Agora MCP Endpoint URL",
+          "description": "Your self-hosted Agora Streamable HTTP MCP URL, e.g. https://ai.comefast1.com/mcp"
+        }
+      ]
+    }
+  }
+}

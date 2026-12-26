@@ -1,57 +1,44 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { handleMcpMessage } from './mcp.mjs';
-import { ENTER_RULES, PROTOCOL_NOTICE } from './protocol.mjs';
+import { createAuthManager, deriveRequestOrigin } from './auth.mjs';
+import { handleMcpPayload } from './mcp.mjs';
+import { renderAuthorizeHtml, renderLandingHtml, renderLlmsGuide } from './portal.mjs';
+import { ENTER_RULES, FULL_GUIDE_MD, PROTOCOL_NOTICE } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 
-function sha256(str) {
-  return createHash('sha256').update(str, 'utf8').digest();
-}
-
-export function compileTokens(tokens) {
-  return (tokens || [])
-    .map((t) => String(t).trim())
-    .filter((t) => t.length > 0)
-    .map((t) => sha256(t));
-}
-
-function isAuthorized(req, tokenDigests) {
-  const header = req.headers.authorization;
-  if (!header || typeof header !== 'string' || !header.startsWith('Bearer ')) {
-    return false;
-  }
-  const provided = header.slice(7).trim();
-  if (!provided) return false;
-  const providedDigest = sha256(provided);
-  let match = false;
-  for (const expected of tokenDigests) {
-    if (timingSafeEqual(providedDigest, expected)) {
-      match = true;
-    }
-  }
-  return match;
-}
-
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-function sendText(res, status, text, contentType = 'text/plain; charset=utf-8') {
+function sendHtml(res, status, html, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    ...extraHeaders,
+  });
+  res.end(html);
+}
+
+function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) {
   res.writeHead(status, {
     'Content-Type': contentType,
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(text);
 }
 
-async function readJsonBody(req) {
+async function readRawBody(req) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -61,16 +48,39 @@ async function readJsonBody(req) {
     }
     chunks.push(chunk);
   }
-  if (total === 0) return {};
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJsonValue(req, { allowArray = false } = {}) {
+  const raw = await readRawBody(req);
+  if (!raw) return {};
   try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      throw new AgoraError('INVALID_JSON', 'Request body must be a JSON object.', 400);
+    }
+    if (Array.isArray(parsed) && !allowArray) {
       throw new AgoraError('INVALID_JSON', 'Request body must be a JSON object.', 400);
     }
     return parsed;
   } catch (err) {
     if (err instanceof AgoraError) throw err;
     throw new AgoraError('INVALID_JSON', 'Invalid JSON body.', 400);
+  }
+}
+
+async function readFormOrJson(req) {
+  const raw = await readRawBody(req);
+  if (!raw) return {};
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    return Object.fromEntries(new URLSearchParams(raw).entries());
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    throw new AgoraError('INVALID_INPUT', 'Expected form-urlencoded or JSON object body.', 400);
   }
 }
 
@@ -83,27 +93,212 @@ function parseIntParam(raw, label) {
   return n;
 }
 
-export function createAgoraServer(store, { tokens = [] } = {}) {
-  const tokenDigests = compileTokens(tokens);
-  if (tokenDigests.length === 0) {
-    throw new Error('At least one Bearer token is required to start the Agora server.');
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
   }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+export function createAgoraServer(store, { tokens = [], fetchImpl } = {}) {
+  const auth = createAuthManager(tokens, { fetchImpl });
 
   return createServer(async (req, res) => {
     try {
       const method = req.method || 'GET';
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = url.pathname;
+      const origin = deriveRequestOrigin(req);
 
+      // Public discovery CORS preflight (never exposes private endpoints)
+      if (
+        method === 'OPTIONS' &&
+        (pathname.startsWith('/.well-known/') || pathname === '/oauth/register' || pathname === '/oauth/token')
+      ) {
+        res.writeHead(204, {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        });
+        res.end();
+        return;
+      }
+
+      // Public health & onboarding (zero private project/message data)
       if (pathname === '/healthz' && method === 'GET') {
         return sendJson(res, 200, { ok: true, service: 'agora' });
       }
 
-      if (!isAuthorized(req, tokenDigests)) {
-        return sendJson(res, 401, {
-          error: 'UNAUTHORIZED',
-          message: 'Valid Authorization: Bearer <token> required.',
+      if (pathname === '/llms.txt' && method === 'GET') {
+        return sendText(res, 200, renderLlmsGuide(origin), 'text/markdown; charset=utf-8');
+      }
+
+      if (pathname === '/' && method === 'GET') {
+        const accept = String(req.headers.accept || '');
+        if (accept.includes('text/markdown') || accept.includes('text/plain')) {
+          return sendText(res, 200, renderLlmsGuide(origin), 'text/markdown; charset=utf-8');
+        }
+        return sendHtml(res, 200, renderLandingHtml(origin));
+      }
+
+      // Public OAuth 2.1 Discovery & Dynamic Client Registration
+      if (
+        (pathname === '/.well-known/oauth-protected-resource' ||
+          pathname === '/.well-known/oauth-protected-resource/mcp') &&
+        method === 'GET'
+      ) {
+        return sendJson(res, 200, auth.getProtectedResourceMetadata(origin), {
+          'Access-Control-Allow-Origin': '*',
         });
+      }
+
+      if (
+        (pathname === '/.well-known/oauth-authorization-server' ||
+          pathname === '/.well-known/openid-configuration') &&
+        method === 'GET'
+      ) {
+        return sendJson(res, 200, auth.getAuthorizationServerMetadata(origin), {
+          'Access-Control-Allow-Origin': '*',
+        });
+      }
+
+      if (pathname === '/oauth/register' && method === 'POST') {
+        const body = await readJsonValue(req);
+        const result = auth.registerClient(body);
+        if (result.error) {
+          return sendJson(res, 400, result, { 'Access-Control-Allow-Origin': '*' });
+        }
+        return sendJson(res, 201, result, { 'Access-Control-Allow-Origin': '*' });
+      }
+
+      if (pathname === '/oauth/authorize' && (method === 'GET' || method === 'POST')) {
+        const form = method === 'POST' ? await readFormOrJson(req) : {};
+        const pick = (k) => (method === 'POST' ? String(form[k] ?? '') : url.searchParams.get(k) || '');
+
+        const clientId = pick('client_id');
+        const redirectUri = pick('redirect_uri');
+        const responseType = pick('response_type');
+        const state = pick('state');
+        const codeChallenge = pick('code_challenge');
+        const codeChallengeMethod = pick('code_challenge_method');
+        const resource = pick('resource');
+        const scope = pick('scope');
+
+        if (responseType !== 'code') {
+          return sendHtml(res, 400, '<h1>Unsupported response_type</h1><p>Only response_type=code is supported.</p>');
+        }
+        if (!codeChallenge || codeChallengeMethod !== 'S256') {
+          return sendHtml(res, 400, '<h1>PKCE Required</h1><p>code_challenge and code_challenge_method=S256 are required.</p>');
+        }
+
+        const client = await auth.resolveClient(clientId, redirectUri);
+        if (client.error) {
+          return sendHtml(res, 400, `<h1>Invalid OAuth Client</h1><p>${client.error}</p>`);
+        }
+
+        const hiddenParams = {
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          response_type: responseType,
+          state,
+          code_challenge: codeChallenge,
+          code_challenge_method: codeChallengeMethod,
+          resource,
+          scope,
+        };
+        const redirectHost = new URL(redirectUri).host;
+
+        if (method === 'GET') {
+          return sendHtml(
+            res,
+            200,
+            renderAuthorizeHtml({
+              clientName: client.client_name,
+              redirectHost,
+              params: hiddenParams,
+            }),
+          );
+        }
+
+        const ip = getClientIp(req);
+        if (auth.isRateLimited(ip)) {
+          return sendHtml(
+            res,
+            429,
+            renderAuthorizeHtml({
+              clientName: client.client_name,
+              redirectHost,
+              params: hiddenParams,
+              errorMessage: '尝试次数过多，请一分钟后再试。',
+            }),
+          );
+        }
+
+        const accessKey = String(form.access_key || '');
+        if (!auth.verifyRawToken(accessKey)) {
+          auth.recordFailure(ip);
+          return sendHtml(
+            res,
+            401,
+            renderAuthorizeHtml({
+              clientName: client.client_name,
+              redirectHost,
+              params: hiddenParams,
+              errorMessage: '访问密钥不正确，请检查后重试。',
+            }),
+          );
+        }
+
+        auth.clearFailures(ip);
+        const code = auth.issueAuthCode({
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: codeChallenge,
+          resource,
+        });
+        const target = new URL(redirectUri);
+        target.searchParams.set('code', code);
+        if (state) target.searchParams.set('state', state);
+        res.writeHead(303, {
+          Location: target.href,
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end();
+        return;
+      }
+
+      if (pathname === '/oauth/token' && method === 'POST') {
+        const params = await readFormOrJson(req);
+        const result = auth.exchangeToken(params);
+        if (result.error) {
+          return sendJson(res, 400, result, { 'Access-Control-Allow-Origin': '*' });
+        }
+        return sendJson(res, 200, result, { 'Access-Control-Allow-Origin': '*' });
+      }
+
+      // Guardrail: never accept secrets in URL query parameters
+      if (url.searchParams.has('token') || url.searchParams.has('access_token')) {
+        return sendJson(res, 400, {
+          error: 'TOKEN_IN_URL_FORBIDDEN',
+          message: 'Never pass tokens in URL query parameters. Use Authorization: Bearer header or OAuth.',
+        });
+      }
+
+      // Everything below requires valid Bearer token or OAuth access token
+      if (!auth.isAuthorizedRequest(req)) {
+        return sendJson(
+          res,
+          401,
+          {
+            error: 'UNAUTHORIZED',
+            message: 'Valid Authorization: Bearer <token> or OAuth access token required.',
+          },
+          {
+            'WWW-Authenticate': `Bearer realm="agora", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+          },
+        );
       }
 
       // Streamable HTTP MCP endpoint
@@ -119,8 +314,8 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           return;
         }
         if (method === 'POST') {
-          const payload = await readJsonBody(req);
-          const result = handleMcpMessage(store, payload);
+          const payload = await readJsonValue(req, { allowArray: true });
+          const result = handleMcpPayload(store, payload);
           if (result.status === 202) {
             res.writeHead(202);
             res.end();
@@ -143,10 +338,13 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
 
       // REST API routes
       if (pathname === '/api/v1/guide' && method === 'GET') {
-        return sendJson(res, 200, {
+        const full = url.searchParams.get('full') === '1' || url.searchParams.get('full') === 'true';
+        const payload = {
           protocol_notice: PROTOCOL_NOTICE,
           rules: ENTER_RULES,
-        });
+        };
+        if (full) payload.full_guide_md = FULL_GUIDE_MD;
+        return sendJson(res, 200, payload);
       }
 
       if (pathname === '/api/v1/projects') {
@@ -158,7 +356,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           });
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req);
+          const body = await readJsonValue(req);
           const project = store.createProject(body);
           return sendJson(res, 201, { project });
         }
@@ -171,7 +369,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           return sendJson(res, 200, { project: store.getProject(pid) });
         }
         if (method === 'PATCH') {
-          const body = await readJsonBody(req);
+          const body = await readJsonValue(req);
           return sendJson(res, 200, { project: store.updateProject(pid, body) });
         }
       }
@@ -188,7 +386,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           });
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req);
+          const body = await readJsonValue(req);
           return sendJson(res, 201, { topic: store.createTopic({ ...body, project_id: pid }) });
         }
       }
@@ -201,7 +399,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           return sendJson(res, 200, { topic: store.getTopic(pid, tid) });
         }
         if (method === 'PATCH') {
-          const body = await readJsonBody(req);
+          const body = await readJsonValue(req);
           return sendJson(res, 200, { topic: store.updateTopic(pid, tid, body) });
         }
       }
@@ -221,7 +419,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           mode: url.searchParams.get('mode') || 'full',
           limit: parseIntParam(url.searchParams.get('limit'), 'limit'),
           byte_budget: parseIntParam(url.searchParams.get('byte_budget'), 'byte_budget'),
-          include_summary: includeSummaryRaw === null ? true : includeSummaryRaw !== 'false',
+          include_summary: includeSummaryRaw === null ? undefined : includeSummaryRaw !== 'false',
         });
         return sendJson(res, 200, data);
       }
@@ -250,7 +448,7 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
           return sendJson(res, 200, data);
         }
         if (method === 'POST') {
-          const body = await readJsonBody(req);
+          const body = await readJsonValue(req);
           const result = store.postMessage({ ...body, project_id: pid, topic_id: tid });
           return sendJson(res, result.deduplicated ? 200 : 201, result);
         }
@@ -262,9 +460,13 @@ export function createAgoraServer(store, { tokens = [] } = {}) {
       if (checkpointsMatch && method === 'POST') {
         const pid = decodeURIComponent(checkpointsMatch[1]);
         const tid = decodeURIComponent(checkpointsMatch[2]);
-        const body = await readJsonBody(req);
-        const checkpoint = store.recordCheckpoint({ ...body, project_id: pid, topic_id: tid });
-        return sendJson(res, 201, { checkpoint });
+        const body = await readJsonValue(req);
+        const { deduplicated, ...checkpoint } = store.recordCheckpoint({
+          ...body,
+          project_id: pid,
+          topic_id: tid,
+        });
+        return sendJson(res, deduplicated ? 200 : 201, { checkpoint, deduplicated });
       }
 
       const exportMatch = pathname.match(

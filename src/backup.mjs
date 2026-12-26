@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -12,6 +12,39 @@ function verifyIntegrity(filePath) {
     }
   } finally {
     checkDb.close();
+  }
+}
+
+export function verifyDatabase(dbPath) {
+  const targetPath = resolve(dbPath);
+  if (!existsSync(targetPath)) {
+    throw new Error(`Database not found: ${targetPath}`);
+  }
+  const db = new DatabaseSync(targetPath, { readOnly: true });
+  try {
+    const integrityRow = db.prepare('PRAGMA integrity_check').get();
+    const fkIssues = db.prepare('PRAGMA foreign_key_check').all();
+    const journalRow = db.prepare('PRAGMA journal_mode').get();
+    const tables = ['projects', 'topics', 'messages', 'checkpoints'];
+    const counts = {};
+    for (const table of tables) {
+      const exists = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(table);
+      counts[table] = exists ? db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n : null;
+    }
+    const ok = integrityRow?.integrity_check === 'ok' && fkIssues.length === 0;
+    return {
+      ok,
+      db_path: targetPath,
+      size_bytes: statSync(targetPath).size,
+      journal_mode: journalRow?.journal_mode ?? null,
+      integrity_check: integrityRow?.integrity_check ?? null,
+      foreign_key_issues: fkIssues.length,
+      counts,
+    };
+  } finally {
+    db.close();
   }
 }
 

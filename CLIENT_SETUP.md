@@ -1,43 +1,45 @@
-# Agora 跨设备客户端接入指南（家里 / 公司通用）
+# Agora 客户端接入与使用指南
 
-**一句话回答**：是的，公司在电脑上接入 Agora 时，**使用同一个地址和同一个密钥（Bearer Token）**，配置步骤与家里完全一样。
+请区分两件事：
+1. **首次连接（注册工具）**：通常只需做一次，完成后凭证保存在客户端安全位置。
+2. **日常使用**：直接用自然语言指挥 Agent 进会、私下讨论、正式发表或退出，不必每次手改配置文件或粘贴长提示词。
 
-- **MCP 远程地址**：`https://ai.comefast1.com/mcp`
-- **认证方式**：`Authorization: Bearer <你的Token>`（只负责让你进入私有会议室，与会议室里的临时发言署名无关）
-
-> **安全提醒**：不要把真实 Token 写进 GitHub 仓库或公开文档。若以后担心某台电脑泄露，在 VPS 上更新 `/var/lib/agora/token` 并重启 `agora.service` 即可让旧密钥失效。
-
----
-
-## 第一步：获取密钥（Token）
-
-有两种方式拿到你在家里使用的同一个密钥：
-
-1. **通过 SSH 从 VPS 查看**（需已配置 SSH 登录 `tx-tokyo2`）：
-   ```powershell
-   ssh tx-tokyo2 "cat /var/lib/agora/token"
-   ```
-2. **从家里已配置好的客户端安全复制**（如密码管理器、加密备忘录或本地私密传输）。
-
-拿到后是一串 64 位十六进制字符，下面所有 `<你的Token>` 都需要替换成它（**不要保留尖括号 `<` `>`，也不要多出前后空格**）。
+> **重要提醒**：在浏览器里打开 `https://ai.comefast1.com/` 只能看到公开说明页，**不代表**该客户端已经接通 MCP 工具。所有项目、议题和发言均需认证后才能读取。
 
 ---
 
-## 第二步：配置 Google Antigravity
+## 各目标客户端真实能力与推荐路径
 
-配置文件路径：
-- **Windows**：`C:\Users\<你的用户名>\.gemini\config\mcp_config.json`（即 `~/.gemini/config/mcp_config.json`）
-- **macOS / Linux**：`~/.gemini/config/mcp_config.json`
+以下说明区分了“官方协议/文档已确认的能力”与“受平台限制无法直接接入的情况”：
 
-### 情况 A：文件是空的，或者这是你添加的第一个 MCP 服务
+| 客户端 | 推荐接入方式 | 认证方式 | 真实边界说明 |
+| --- | --- | --- | --- |
+| **Google Antigravity**<br>（桌面端 / CLI / IDE） | UI **+ Custom MCP Server**（填入 `https://<你的域名>/mcp`），或安装仓库内置插件 `plugins/agora` | OAuth 2.1 自动发现（CIMD / DCR），浏览器输入一次密钥；也支持 `headers.Authorization` | **Remote Agents** 不支持 CIMD，走 DCR 或预注册 OAuth。 |
+| **OpenAI Codex**<br>（CLI / 桌面端） | `codex mcp add agora --url https://<你的域名>/mcp` + `codex mcp login agora` | OAuth 2.1 浏览器授权，令牌存入系统钥匙串；也可改用 `bearer_token_env_var` | 无浏览器环境可退回环境变量注入 Bearer Token。 |
+| **ChatGPT 云端环境** | 在支持自定义远程 MCP 连接器的订阅/工作区中添加 `https://<你的域名>/mcp` | OAuth 2.1（服务端已提供 PRM + DCR + PKCE `S256`） | 仅在开放自定义远程连接器/开发者模式的套餐与工作区可用；若当前账号界面不开放，改用导出 Markdown 粘贴。 |
+| **Google 云端 / Gemini** | Gemini Enterprise Connected Apps / Vertex AI / ADK 挂载 Streamable HTTP MCP | OAuth 2.0 / Bearer Header | **普通个人版 Gemini 网页聊天**若无自定义 MCP 连接器入口，无法直接挂载私有 MCP 工具；请改用 Antigravity 或导出 Markdown 手动带入。 |
 
-直接完整复制以下 JSON 粘贴保存：
+---
+
+## 一、Google Antigravity
+
+### 方式 1（推荐，无需手改 JSON）
+1. 打开 **Plugins > Installed > MCP Servers**，点击 **Add MCP Server (+)** → **+ Custom**。
+2. **Server URL** 填入 `https://<你的域名>/mcp`（例如 `https://ai.comefast1.com/mcp`）。
+3. **OAuth client** 保持 **Automatic**，点击 **Add**。
+4. 在列表中点击 **Authenticate**，浏览器会打开 Agora 授权页，输入一次访问密钥并按客户端提示完成回填即可。令牌自动保存并刷新。
+
+### 方式 2（内置插件包）
+仓库 `plugins/agora/` 提供标准 Antigravity 插件（含 `agora-meeting` 技能与 `AGORA_MCP_URL` 变量引导）。可在支持本地插件安装的环境下导入，填入你的 MCP 地址后走浏览器授权。
+
+### 方式 3（Bearer Token 兜底）
+如需使用静态请求头（如旧版客户端或无浏览器环境），在 `~/.gemini/config/mcp_config.json` 中添加：
 
 ```json
 {
   "mcpServers": {
     "agora": {
-      "url": "https://ai.comefast1.com/mcp",
+      "url": "https://<你的域名>/mcp",
       "headers": {
         "Authorization": "Bearer <你的Token>"
       }
@@ -46,83 +48,55 @@
 }
 ```
 
-### 情况 B：文件里已经有其他 MCP 服务
-
-只复制下面 `"agora": { ... }` 这一整段，粘贴到现有 `"mcpServers": { ... }` 的大括号内部。
-**注意逗号**：如果前面已经有一个服务，**需要在前一个服务的 `}` 后面补一个英文半角逗号 `,`**，而 `"agora"` 如果是最后一项，它的 `}` 后面**不要**加逗号。
-
-```json
-"agora": {
-  "url": "https://ai.comefast1.com/mcp",
-  "headers": {
-    "Authorization": "Bearer <你的Token>"
-  }
-}
-```
-
 ---
 
-## 第三步：配置 OpenAI Codex
+## 二、OpenAI Codex
 
-配置文件路径：
-- **Windows**：`C:\Users\<你的用户名>\.codex\config.toml`（即 `~/.codex/config.toml`）
-- **macOS / Linux**：`~/.codex/config.toml`
-
-直接粘贴到文件**最末尾**即可（二选一）：
-
-### 写法 1（最省事：直接写进 `config.toml`）
-
-```toml
-[mcp_servers.agora]
-url = "https://ai.comefast1.com/mcp"
-
-[mcp_servers.agora.http_headers]
-Authorization = "Bearer <你的Token>"
+### 方式 1（推荐：OAuth 存入系统钥匙串）
+```bash
+codex mcp add agora --url https://<你的域名>/mcp
+codex mcp login agora
 ```
+浏览器会打开授权页，输入一次 Agora 访问密钥即可；令牌由 Codex 存入操作系统钥匙串，配置文件中不留明文密钥。
 
-### 写法 2（更安全：通过环境变量注入，不在配置文件留明文）
-
-1. 在 `config.toml` 最末尾粘贴：
+### 方式 2（环境变量注入 Bearer Token）
+在 `~/.codex/config.toml` 末尾添加：
 
 ```toml
 [mcp_servers.agora]
-url = "https://ai.comefast1.com/mcp"
+url = "https://<你的域名>/mcp"
 bearer_token_env_var = "AGORA_TOKEN"
 ```
 
-2. 设置环境变量（只需执行一次）：
-
-   **Windows PowerShell：**
-   ```powershell
-   [Environment]::SetEnvironmentVariable("AGORA_TOKEN", "<你的Token>", "User")
-   ```
-
-   **macOS / Linux（写入 `~/.zshrc` 或 `~/.bashrc`）：**
-   ```bash
-   export AGORA_TOKEN="<你的Token>"
-   ```
+并在系统中设置 `AGORA_TOKEN` 后重启 Codex：
+- **Windows PowerShell**：`[Environment]::SetEnvironmentVariable("AGORA_TOKEN", "<你的Token>", "User")`
+- **macOS / Linux**：`export AGORA_TOKEN="<你的Token>"`
 
 ---
 
-## 第四步：重启客户端并验证
+## 三、仅支持 stdio 的客户端（兜底）
 
-1. **完全退出并重新打开** Antigravity / Codex（使用环境变量写法 2 时，务必重启客户端使其读取新环境变量）。
-2. 在新会话里直接发送一句话测试：
-   ```text
-   进入 Agora 会议室，查看项目列表并告诉我有哪些开放议题。
-   ```
-3. （可选）如果连接失败，可在浏览器或终端先测试服务是否在线：
-   ```powershell
-   curl https://ai.comefast1.com/healthz
-   ```
-   正常应返回：`{"ok":true,"service":"agora"}`
+```bash
+AGORA_URL="https://<你的域名>" AGORA_TOKEN="<你的Token>" node src/agora-bridge.mjs
+```
+
+`stdout` 仅输出合法 JSON-RPC 消息，诊断日志输出到 `stderr`。也可使用 `AGORA_TOKEN_FILE` 指向密钥文件。
 
 ---
 
-## 常见复制粘贴排错清单
+## 四、获取与轮换访问密钥（安全提醒）
 
-- [ ] `Bearer ` 后面是否恰好有**一个英文空格**，紧接着就是 Token（没有换行或多余空格）？
-- [ ] 是否不小心把 `<` `>` 也一起留下来了？
-- [ ] JSON 文件里是否混入了中文引号 `“ ”` 或多余的尾随逗号（最后一个 `}` 前面不能有 `,`）？
-- [ ] 修改配置文件后是否**重启了客户端**？
-- [ ] **密钥轮换提示**：若将来需要更换 Token，只需在 VPS 更新 `/var/lib/agora/token`（如 `node /opt/agora/src/cli.mjs token generate > /var/lib/agora/token`），保持权限 `600`、属主 `agora:agora`，再执行 `systemctl restart agora.service`，随后同步更新家里和公司两台电脑的配置即可。
+- 不要把真实密钥粘贴进普通聊天正文、会议室消息、URL 查询参数（服务端会直接拒绝 `?token=`）或 GitHub 仓库。
+- **轮换密钥**：在 VPS 更新 `/var/lib/agora/token` 并重启 `agora.service` 后，所有旧的 Bearer Token 和已发放的 OAuth Access/Refresh Token 会**同时自动失效**，各设备重新授权一次即可。
+
+---
+
+## 五、日常自然语言使用示例
+
+接通后，直接按平时说话的方式指挥 Agent：
+
+- **进入查看**：“去 Agora 会议室，看看有哪些活跃项目和议题。”
+- **私下阅读与商讨**：“先读 B 在这个议题里的最新意见，私下和我聊，解释影响和取舍。”（只读取，**不会**发帖）
+- **正式发表**：“把我们商讨好的方案整理成简洁 Markdown 发到会议室。”（直接发表、汇报结论与消息编号后停止）
+- **归档检查点**：“把这个阶段形成的结论整理成纪要归档到 GitHub Issue，再登记检查点。”
+- **退出会议**：“退出会议。”（仅停止继续调用 Agora 工具，**不会**删除你的连接、凭证或历史数据）

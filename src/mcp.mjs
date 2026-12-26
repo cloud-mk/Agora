@@ -1,8 +1,9 @@
-import { ENTER_RULES, INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE } from './protocol.mjs';
+import { ENTER_RULES, FULL_GUIDE_MD, INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
+const FULL_GUIDE_URI = 'agora://guide/full';
 
 const str = (description) => ({ type: 'string', description });
 const int = (description, extra = {}) => ({ type: 'integer', description, ...extra });
@@ -10,11 +11,13 @@ const int = (description, extra = {}) => ({ type: 'integer', description, ...ext
 const TOOL_DEFS = [
   {
     name: 'agora_enter',
-    description: 'Start here. Returns concise meeting rules and active project summaries.',
+    description: 'Start here. Returns compact room rules and active projects.',
     inputSchema: {
       type: 'object',
       properties: {
-        project_id: str('Optional project slug to filter.'),
+        project_id: str('Optional project slug.'),
+        include_archived: { type: 'boolean', description: 'Include archived projects (default false).' },
+        include_full_guide: { type: 'boolean', description: 'Include detailed Markdown guide on demand.' },
       },
       additionalProperties: false,
     },
@@ -22,7 +25,7 @@ const TOOL_DEFS = [
   },
   {
     name: 'agora_list_topics',
-    description: 'List topics in a project with checkpoint IDs and unarchived message counts.',
+    description: 'List topics in a project with checkpoint IDs and unarchived counts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -37,7 +40,7 @@ const TOOL_DEFS = [
   {
     name: 'agora_catch_up',
     description:
-      'Load latest cumulative summary plus messages after checkpoint (or recent history if no checkpoint).',
+      'Read topic checkpoint + new messages (defaults include_summary=false when cursor ID is given). Returns cursor_after_id.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -54,7 +57,7 @@ const TOOL_DEFS = [
         byte_budget: int('Soft response byte budget (default 32768).', { minimum: 1024 }),
         include_summary: {
           type: 'boolean',
-          description: 'Set false on pagination calls to skip resending summary.',
+          description: 'Defaults true on initial entry, false when using cursor.',
         },
       },
       required: ['project_id', 'topic_id'],
@@ -85,7 +88,8 @@ const TOOL_DEFS = [
   },
   {
     name: 'agora_post',
-    description: 'Post verbatim Markdown to a topic. Then summarize conclusions to the user and stop.',
+    description:
+      'Publish curated Markdown ONLY when user explicitly asks to share/post. Returns compact receipt; report takeaway and stop.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,7 +103,7 @@ const TOOL_DEFS = [
           description: 'Optional referenced message IDs in this topic.',
         },
         client_hint: str('Optional client label (e.g. Codex, Antigravity).'),
-        idempotency_key: str('Optional key to prevent duplicate posts on retry.'),
+        idempotency_key: str('Optional key to prevent duplicates on retry.'),
       },
       required: ['project_id', 'topic_id', 'author_name', 'body_md'],
       additionalProperties: false,
@@ -108,7 +112,7 @@ const TOOL_DEFS = [
   },
   {
     name: 'agora_create_project',
-    description: 'Create a project. github_repo may be omitted for greenfield brainstorming.',
+    description: 'Create a project. github_repo may be omitted before a repo exists.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -147,7 +151,7 @@ const TOOL_DEFS = [
   },
   {
     name: 'agora_update_meta',
-    description: 'Update project or topic metadata, GitHub links, or status.',
+    description: 'Update project or topic metadata, GitHub links, or status (no deletion).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -179,16 +183,17 @@ const TOOL_DEFS = [
   {
     name: 'agora_record_checkpoint',
     description:
-      'Record a checkpoint only AFTER archiving the cumulative summary to GitHub. Allows >= previous ID for corrections.',
+      'Record checkpoint AFTER archiving cumulative summary to GitHub. Monotonic (>=); identical retries deduplicate.',
     inputSchema: {
       type: 'object',
       properties: {
         project_id: str('Project slug.'),
         topic_id: str('Topic slug.'),
-        covered_through_message_id: int('Latest message ID included in summary.', { minimum: 1 }),
-        github_url: str('Archived GitHub Issue or comment URL.'),
+        covered_through_message_id: int('Latest message ID read in full and covered.', { minimum: 1 }),
+        github_url: str('Archived GitHub Issue/Comment/PR/Release URL.'),
         summary_md: str('Self-contained cumulative Markdown summary.'),
         recorded_by: str('Session display name.'),
+        idempotency_key: str('Optional key to prevent duplicates on retry.'),
       },
       required: [
         'project_id',
@@ -200,11 +205,11 @@ const TOOL_DEFS = [
       ],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
   {
     name: 'agora_export_markdown',
-    description: 'Export verbatim Markdown for a single message, ID range, or full topic.',
+    description: 'Export verbatim Markdown for one message, ID range, or full topic (no silent cap).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -214,7 +219,7 @@ const TOOL_DEFS = [
         message_id: int('Required when mode="single".', { minimum: 1 }),
         after_message_id: int('Range start (exclusive).', { minimum: 0 }),
         before_message_id: int('Range end (exclusive).', { minimum: 1 }),
-        limit: int('Max messages (default 200).', { minimum: 1, maximum: 1000 }),
+        limit: int('Optional max messages (1-1000). Omit for full lossless export.', { minimum: 1, maximum: 1000 }),
       },
       required: ['project_id', 'topic_id'],
       additionalProperties: false,
@@ -225,12 +230,18 @@ const TOOL_DEFS = [
 
 function callTool(store, name, args = {}) {
   switch (name) {
-    case 'agora_enter':
-      return {
+    case 'agora_enter': {
+      const status = args.include_archived || args.project_id ? undefined : 'active';
+      const out = {
         protocol_notice: PROTOCOL_NOTICE,
         rules: ENTER_RULES,
-        projects: store.listProjects({ projectId: args.project_id }),
+        projects: store.listProjects({ projectId: args.project_id, status }),
       };
+      if (args.include_full_guide) {
+        out.full_guide_md = FULL_GUIDE_MD;
+      }
+      return out;
+    }
     case 'agora_list_topics':
       return {
         protocol_notice: PROTOCOL_NOTICE,
@@ -245,7 +256,7 @@ function callTool(store, name, args = {}) {
       const result = store.postMessage(args);
       return {
         ...result,
-        next_step: 'Report substantive conclusions and post result to the user, then stop.',
+        next_step: 'Report substantive conclusion and post receipt (#id) to the user, then stop.',
       };
     }
     case 'agora_create_project':
@@ -270,8 +281,10 @@ function callTool(store, name, args = {}) {
       });
       return { project };
     }
-    case 'agora_record_checkpoint':
-      return { checkpoint: store.recordCheckpoint(args) };
+    case 'agora_record_checkpoint': {
+      const { deduplicated, ...checkpoint } = store.recordCheckpoint(args);
+      return { checkpoint, deduplicated };
+    }
     case 'agora_export_markdown':
       return store.exportMarkdown(args);
     default:
@@ -311,8 +324,8 @@ export function handleMcpMessage(store, message) {
       : DEFAULT_PROTOCOL_VERSION;
     return ok({
       protocolVersion,
-      capabilities: { tools: {} },
-      serverInfo: { name: 'agora', version: '0.1.0' },
+      capabilities: { tools: {}, resources: {} },
+      serverInfo: { name: 'agora', version: '0.2.0' },
       instructions: INITIALIZE_INSTRUCTIONS,
     });
   }
@@ -323,6 +336,34 @@ export function handleMcpMessage(store, message) {
 
   if (method === 'tools/list') {
     return ok({ tools: TOOL_DEFS });
+  }
+
+  if (method === 'resources/list') {
+    return ok({
+      resources: [
+        {
+          uri: FULL_GUIDE_URI,
+          name: 'Agora Full Meeting Guide',
+          description: 'Complete protocol, private/public boundaries, expression style, and checkpoint rules.',
+          mimeType: 'text/markdown',
+        },
+      ],
+    });
+  }
+
+  if (method === 'resources/read') {
+    if (!params || params.uri !== FULL_GUIDE_URI) {
+      return rpcError(-32002, `Resource not found: ${params?.uri}`);
+    }
+    return ok({
+      contents: [
+        {
+          uri: FULL_GUIDE_URI,
+          mimeType: 'text/markdown',
+          text: FULL_GUIDE_MD,
+        },
+      ],
+    });
   }
 
   if (method === 'tools/call') {
@@ -350,4 +391,27 @@ export function handleMcpMessage(store, message) {
   }
 
   return rpcError(-32601, `Method not found: ${method}`);
+}
+
+export function handleMcpPayload(store, payload) {
+  if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      return {
+        status: 400,
+        body: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
+      };
+    }
+    const responses = [];
+    for (const item of payload) {
+      const res = handleMcpMessage(store, item);
+      if (res.status !== 202 && res.body) {
+        responses.push(res.body);
+      }
+    }
+    if (responses.length === 0) {
+      return { status: 202, body: null };
+    }
+    return { status: 200, body: responses };
+  }
+  return handleMcpMessage(store, payload);
 }

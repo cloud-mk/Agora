@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { backupDatabase, restoreDatabase } from './backup.mjs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { backupDatabase, restoreDatabase, verifyDatabase } from './backup.mjs';
 import { createAgoraServer } from './http.mjs';
 import { openStore } from './store.mjs';
 
@@ -50,7 +50,7 @@ function loadTokens() {
 }
 
 function printUsage() {
-  console.log(`Agora V1 CLI
+  console.log(`Agora CLI (v0.2.0)
 Usage:
   node src/cli.mjs serve
   node src/cli.mjs token generate
@@ -62,6 +62,8 @@ Usage:
   node src/cli.mjs topic create <project_id> <topic_id> --title <title> [--context <md>] [--issue <url>]
   node src/cli.mjs topic update <project_id> <topic_id> [--title <title>] [--context <md>] [--issue <url>] [--status open|closed]
   node src/cli.mjs topic delete <project_id> <topic_id> --confirm <project_id>/<topic_id>
+  node src/cli.mjs export <project_id> <topic_id> [--out <file.md>]
+  node src/cli.mjs verify
   node src/cli.mjs backup [--out <path>]
   node src/cli.mjs restore <backup_file> <new_data_dir>
 
@@ -103,6 +105,41 @@ function main() {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    return;
+  }
+
+  if (cmd === 'verify') {
+    const { flags } = parseFlags(sub ? [sub, ...rest] : rest);
+    const dbPath = getDbPath(flags);
+    const report = verifyDatabase(dbPath);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exit(1);
+    return;
+  }
+
+  if (cmd === 'export') {
+    const args = sub ? [sub, ...rest] : rest;
+    const { positional, flags } = parseFlags(args);
+    const [pid, tid] = positional;
+    if (!pid || !tid) {
+      throw new Error('Usage: export <project_id> <topic_id> [--out <file.md>]');
+    }
+    const store = openStore(getDbPath(flags));
+    try {
+      const result = store.exportMarkdown({ project_id: pid, topic_id: tid, mode: 'full' });
+      if (flags.out) {
+        const outFile = resolve(flags.out);
+        mkdirSync(dirname(outFile), { recursive: true });
+        writeFileSync(outFile, result.markdown, 'utf8');
+        console.log(
+          JSON.stringify({ exported_path: outFile, message_count: result.message_count }, null, 2),
+        );
+      } else {
+        process.stdout.write(result.markdown);
+      }
+    } finally {
+      store.close();
+    }
     return;
   }
 
