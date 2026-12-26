@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { PROTOCOL_NOTICE } from './protocol.mjs';
+import { createHmac } from 'node:crypto';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMPACT_PREVIEW_CHARS = 400;
@@ -62,26 +62,20 @@ function validateGithubRepo(value) {
   return value.trim();
 }
 
-function parseGithubUrl(value, label = 'github_url') {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new AgoraError('INVALID_INPUT', `${label} must be a valid https://github.com/ URL.`, 400);
-  }
+function githubIssue(value, project, binding = false) {
+  if (binding && (value == null || value === '')) return null;
+  const fail = () => {
+    throw new AgoraError('GITHUB_URL_MISMATCH', 'Expected a GitHub Issue in the bound repository, matching the bound topic issue.');
+  };
+  if (!project.github_repo || typeof value !== 'string') fail();
   let url;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new AgoraError('INVALID_INPUT', `${label} must be a valid https://github.com/ URL.`, 400);
-  }
-  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com') {
-    throw new AgoraError('INVALID_INPUT', `${label} must use https://github.com/.`, 400);
-  }
-  return url;
-}
-
-function normalizeOptionalGithubIssueUrl(value) {
-  if (value === undefined) return undefined;
-  if (value === null || value === '') return null;
-  return parseGithubUrl(value, 'github_issue_url').href;
+  try { url = new URL(value); } catch { fail(); }
+  if (url.origin !== 'https://github.com' || url.username || url.password || url.search ||
+      /[\\\s]/.test(value) || !/^https:\/\/github\.com\//i.test(value)) fail();
+  const parts = /^\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)\/?$/.exec(url.pathname);
+  if (!parts || parts[1].toLowerCase() !== project.github_repo.toLowerCase()) fail();
+  if (url.hash && (binding || !/^#issuecomment-[1-9]\d*$/.test(url.hash))) fail();
+  return 'https://github.com/' + parts[1].toLowerCase() + '/issues/' + parts[2] + url.hash;
 }
 
 function parseReplyToIds(raw) {
@@ -107,7 +101,7 @@ function formatMessageRow(row, compact = false) {
   if (compact && row.body_md.length > COMPACT_PREVIEW_CHARS) {
     return {
       ...base,
-      body_md: row.body_md.slice(0, COMPACT_PREVIEW_CHARS),
+      body_md: row.body_md.slice(0, COMPACT_PREVIEW_CHARS).replace(/[\uD800-\uDBFF]$/, ''),
       truncated: true,
       full_bytes: fullBytes,
     };
@@ -160,35 +154,10 @@ function formatCheckpointRow(row) {
   };
 }
 
-function validateCheckpointGithubUrl(githubUrl, project, topic) {
-  const url = parseGithubUrl(githubUrl, 'github_url');
-  const segments = url.pathname.split('/').filter(Boolean);
-
-  if (project.github_repo) {
-    const repoPath = segments.length >= 2 ? `${segments[0]}/${segments[1]}`.toLowerCase() : '';
-    if (repoPath !== project.github_repo.toLowerCase()) {
-      throw new AgoraError(
-        'GITHUB_URL_MISMATCH',
-        `github_url must belong to bound repository ${project.github_repo}.`,
-        400,
-      );
-    }
+function writable(project, topic) {
+  if (project.status !== 'active' || (topic && topic.status !== 'open')) {
+    throw new AgoraError('READ_ONLY', 'Reopen the project/topic before writing.', 409);
   }
-
-  if (topic.github_issue_url) {
-    const issueUrl = parseGithubUrl(topic.github_issue_url, 'github_issue_url');
-    const normalizedPath = url.pathname.replace(/\/+$/, '').toLowerCase();
-    const expectedPath = issueUrl.pathname.replace(/\/+$/, '').toLowerCase();
-    if (normalizedPath !== expectedPath) {
-      throw new AgoraError(
-        'GITHUB_URL_MISMATCH',
-        `github_url must match bound topic issue ${topic.github_issue_url}.`,
-        400,
-      );
-    }
-  }
-
-  return url.href;
 }
 
 export function openStore(dbPath) {
@@ -197,9 +166,9 @@ export function openStore(dbPath) {
   }
   const db = new DatabaseSync(dbPath);
   db.exec(`
+    PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY,
@@ -257,7 +226,51 @@ export function openStore(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_checkpoints_topic
       ON checkpoints(project_id, topic_id, id DESC);
+
+    -- Also protect existing databases where the original table had no composite message FK.
+    CREATE TRIGGER IF NOT EXISTS checkpoint_target BEFORE INSERT ON checkpoints
+    WHEN NOT EXISTS (SELECT 1 FROM messages WHERE project_id = NEW.project_id
+      AND topic_id = NEW.topic_id AND id = NEW.covered_through_message_id)
+      OR NEW.covered_through_message_id < (SELECT covered_through_message_id FROM checkpoints
+        WHERE project_id = NEW.project_id AND topic_id = NEW.topic_id ORDER BY id DESC LIMIT 1)
+    BEGIN SELECT RAISE(ABORT, 'invalid checkpoint position'); END;
+
+    CREATE TRIGGER IF NOT EXISTS reply_target BEFORE INSERT ON messages
+    WHEN EXISTS (SELECT 1 FROM json_each(NEW.reply_to_ids) r WHERE r.type != 'integer'
+      OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.project_id = NEW.project_id
+        AND m.topic_id = NEW.topic_id AND m.id = r.value))
+    BEGIN SELECT RAISE(ABORT, 'invalid reply target'); END;
+
+    CREATE TABLE IF NOT EXISTS cursor_key (id INTEGER PRIMARY KEY CHECK(id=1), value BLOB NOT NULL);
+    INSERT OR IGNORE INTO cursor_key VALUES (1, randomblob(32));
   `);
+
+  // A cursor proves contiguous delivery, never human comprehension or authorization.
+  // It survives server restarts without per-client read state.
+  const key = db.prepare('SELECT value FROM cursor_key WHERE id=1').get().value;
+  function cursor(pid, tid, checkpoint, position) {
+    const tag = createHmac('sha256', key)
+      .update(JSON.stringify([pid, tid, checkpoint?.id ?? 0, position])).digest('base64url').slice(0, 22);
+    return position + '.' + tag;
+  }
+
+  function atomic(fn, write = true) {
+    return (...args) => {
+      if (write && args.some(arg => arg && typeof arg === 'object' && Object.values(arg).some(value =>
+        typeof value === 'string' && (!value.isWellFormed() || value.includes('\0'))))) {
+        throw new AgoraError('INVALID_INPUT', 'Use valid Unicode without NUL characters.');
+      }
+      db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
+      try {
+        const result = fn(...args);
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK');
+        throw error;
+      }
+    };
+  }
 
   function getProject(projectId) {
     validateSlug(projectId, 'project_id');
@@ -332,7 +345,12 @@ export function openStore(dbPath) {
     }
     if (github_repo !== undefined) {
       sets.push('github_repo = ?');
-      args.push(validateGithubRepo(github_repo));
+      const repo = validateGithubRepo(github_repo);
+      if (repo?.toLowerCase() !== getProject(projectId).github_repo?.toLowerCase() &&
+          db.prepare('SELECT 1 FROM topics WHERE project_id=? AND github_issue_url IS NOT NULL').get(projectId)) {
+        throw new AgoraError('CONFLICT', 'Project already has bound issues. Keep the repository or create a new project.', 409);
+      }
+      args.push(repo);
     }
     if (status !== undefined) {
       if (status !== 'active' && status !== 'archived') {
@@ -410,13 +428,14 @@ export function openStore(dbPath) {
   }
 
   function createTopic({ project_id, id, title, context = '', github_issue_url = null }) {
-    getProject(project_id);
+    const project = getProject(project_id);
+    writable(project);
     validateSlug(id, 'id');
     const cleanTitle = validateNonEmptyString(title, 'title', 200);
     if (typeof context !== 'string') {
       throw new AgoraError('INVALID_INPUT', 'context must be a string.', 400);
     }
-    const issueUrl = normalizeOptionalGithubIssueUrl(github_issue_url);
+    const issueUrl = githubIssue(github_issue_url, project, true);
     const exists = db
       .prepare('SELECT 1 FROM topics WHERE project_id = ? AND id = ?')
       .get(project_id, id);
@@ -453,7 +472,13 @@ export function openStore(dbPath) {
     }
     if (github_issue_url !== undefined) {
       sets.push('github_issue_url = ?');
-      args.push(normalizeOptionalGithubIssueUrl(github_issue_url));
+      const project = getProject(projectId);
+      const issue = githubIssue(github_issue_url, project, true);
+      if (getLatestCheckpoint(projectId, topicId) &&
+          issue !== githubIssue(getTopic(projectId, topicId).github_issue_url, project, true)) {
+        throw new AgoraError('CONFLICT', 'Keep the archived issue or create a new topic.', 409);
+      }
+      args.push(issue);
     }
     if (status !== undefined) {
       if (status !== 'open' && status !== 'closed') {
@@ -501,9 +526,9 @@ export function openStore(dbPath) {
     client_hint = '',
     idempotency_key = null,
   }) {
-    getTopic(project_id, topic_id);
+    const topic = getTopic(project_id, topic_id);
     const author = validateNonEmptyString(author_name, 'author_name', 80);
-    if (typeof body_md !== 'string' || body_md.length === 0) {
+    if (typeof body_md !== 'string' || !body_md.trim()) {
       throw new AgoraError('INVALID_INPUT', 'body_md must be a non-empty string.', 400);
     }
     const hint = client_hint === undefined || client_hint === null ? '' : String(client_hint).slice(0, 80);
@@ -530,6 +555,10 @@ export function openStore(dbPath) {
         )
         .get(project_id, topic_id, idemKey);
       if (existing) {
+        if (existing.author_name !== author || existing.body_md !== body_md ||
+            existing.reply_to_ids !== JSON.stringify(cleanReplies)) {
+          throw new AgoraError('RETRY_CONFLICT', 'This retry key already identifies a different message.', 409);
+        }
         return {
           message: formatMessageReceipt(existing),
           deduplicated: true,
@@ -537,6 +566,7 @@ export function openStore(dbPath) {
       }
     }
 
+    writable(getProject(project_id), topic);
     if (cleanReplies.length > 0) {
       const placeholders = cleanReplies.map(() => '?').join(',');
       const found = db
@@ -555,43 +585,25 @@ export function openStore(dbPath) {
     }
 
     const ts = nowMs();
-    try {
-      const res = db
-        .prepare(
-          `INSERT INTO messages (project_id, topic_id, author_name, client_hint, reply_to_ids, body_md, idempotency_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(project_id, topic_id, author, hint, JSON.stringify(cleanReplies), body_md, idemKey, ts);
-      db.prepare('UPDATE topics SET updated_at = ? WHERE project_id = ? AND id = ?').run(
-        ts,
-        project_id,
-        topic_id,
-      );
-      db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(ts, project_id);
-      const created = db
-        .prepare('SELECT * FROM messages WHERE id = ?')
-        .get(Number(res.lastInsertRowid));
-      return {
-        message: formatMessageReceipt(created),
-        deduplicated: false,
-      };
-    } catch (err) {
-      if (idemKey && String(err.message).includes('UNIQUE constraint failed')) {
-        const existing = db
-          .prepare(
-            `SELECT * FROM messages
-             WHERE project_id = ? AND topic_id = ? AND idempotency_key = ?`,
-          )
-          .get(project_id, topic_id, idemKey);
-        if (existing) {
-          return {
-            message: formatMessageReceipt(existing),
-            deduplicated: true,
-          };
-        }
-      }
-      throw err;
-    }
+    const res = db
+      .prepare(
+        `INSERT INTO messages (project_id, topic_id, author_name, client_hint, reply_to_ids, body_md, idempotency_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(project_id, topic_id, author, hint, JSON.stringify(cleanReplies), body_md, idemKey, ts);
+    db.prepare('UPDATE topics SET updated_at = ? WHERE project_id = ? AND id = ?').run(
+      ts,
+      project_id,
+      topic_id,
+    );
+    db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(ts, project_id);
+    const created = db
+      .prepare('SELECT * FROM messages WHERE id = ?')
+      .get(Number(res.lastInsertRowid));
+    return {
+      message: formatMessageReceipt(created),
+      deduplicated: false,
+    };
   }
 
   function getMessagesByIds(projectId, topicId, messageIds) {
@@ -619,7 +631,6 @@ export function openStore(dbPath) {
     const foundSet = new Set(rows.map((r) => r.id));
     const missingIds = cleanIds.filter((id) => !foundSet.has(id));
     return {
-      protocol_notice: PROTOCOL_NOTICE,
       project_id: projectId,
       topic_id: topicId,
       messages: rows.map((r) => formatMessageRow(r, false)),
@@ -627,198 +638,100 @@ export function openStore(dbPath) {
     };
   }
 
+  function requireMessage(pid, tid, id) {
+    if (!Number.isSafeInteger(id) || id <= 0 ||
+        !db.prepare('SELECT 1 FROM messages WHERE project_id=? AND topic_id=? AND id=?').get(pid, tid, id)) {
+      throw new AgoraError('INVALID_POSITION', 'Position must belong to this project and topic.');
+    }
+  }
+
   function catchUp({
-    project_id,
-    topic_id,
-    after_message_id,
-    before_message_id,
-    mode = 'full',
-    limit = DEFAULT_LIMIT,
-    byte_budget = DEFAULT_BYTE_BUDGET,
-    include_summary = true,
+    project_id: pid, topic_id: tid, after_message_id: after, before_message_id: before,
+    coverage, through_message_id: through, include_summary, mode = 'full', limit = DEFAULT_LIMIT, byte_budget = DEFAULT_BYTE_BUDGET,
   }) {
-    const project = getProject(project_id);
-    const topic = getTopic(project_id, topic_id);
-    if (mode !== 'full' && mode !== 'compact') {
-      throw new AgoraError('INVALID_INPUT', 'mode must be "full" or "compact".', 400);
+    const project = getProject(pid);
+    const topic = getTopic(pid, tid);
+    const latest = getLatestCheckpoint(pid, tid);
+    const start = latest?.covered_through_message_id ?? 0;
+    const reverse = before !== undefined;
+    const initial = !reverse && after === undefined && !coverage;
+    const background = include_summary ?? initial;
+    if (!['compact', 'full'].includes(mode) || [before, after, coverage].filter(v => v !== undefined).length > 1) {
+      throw new AgoraError('INVALID_INPUT', 'Choose full or compact, with at most one cursor.');
     }
-    if (after_message_id !== undefined && before_message_id !== undefined) {
-      throw new AgoraError(
-        'INVALID_INPUT',
-        'Specify at most one of after_message_id or before_message_id.',
-        400,
-      );
-    }
-    if (
-      after_message_id !== undefined &&
-      (!Number.isInteger(after_message_id) || after_message_id < 0)
-    ) {
-      throw new AgoraError('INVALID_INPUT', 'after_message_id must be a non-negative integer.', 400);
-    }
-    if (
-      before_message_id !== undefined &&
-      (!Number.isInteger(before_message_id) || before_message_id <= 0)
-    ) {
-      throw new AgoraError('INVALID_INPUT', 'before_message_id must be a positive integer.', 400);
-    }
-    const cleanLimit = Math.min(MAX_LIMIT, Math.max(1, Number.isInteger(limit) ? limit : DEFAULT_LIMIT));
-    const cleanBudget = Math.max(1024, Number.isInteger(byte_budget) ? byte_budget : DEFAULT_BYTE_BUDGET);
-
-    const latestCheckpoint = getLatestCheckpoint(project_id, topic_id);
-    const isCompact = mode === 'compact';
-
-    let remainingBudget = cleanBudget;
-    let summaryExceedsBudget = false;
-    const summaryPayload = include_summary ? latestCheckpoint : null;
-    if (summaryPayload) {
-      const summaryBytes = Buffer.byteLength(summaryPayload.summary_md, 'utf8');
-      if (summaryBytes > remainingBudget) {
-        summaryExceedsBudget = true;
-        remainingBudget = 0;
-      } else {
-        remainingBudget -= summaryBytes;
+    let offset = 0;
+    if (coverage) {
+      const label = coverage.split('.')[0];
+      const partial = label.startsWith('s');
+      offset = partial ? Number(label.slice(1)) : 0;
+      after = partial ? start : Number(label);
+      if (after < start || coverage !== cursor(pid, tid, latest, partial ? label : after)) {
+        throw new AgoraError('STALE_CURSOR', 'Checkpoint changed or invalid cursor. Restart catch-up.', 409);
       }
     }
-
-    const useBefore =
-      before_message_id !== undefined ||
-      (after_message_id === undefined && !latestCheckpoint);
-
-    let messages = [];
-    let hasMore = false;
-    let nextAfterId = null;
-    let hasOlder = false;
-    let nextBeforeId = null;
-
-    if (summaryExceedsBudget) {
-      const cursor =
-        after_message_id !== undefined
-          ? after_message_id
-          : latestCheckpoint.covered_through_message_id;
-      const pending = db
-        .prepare(
-          `SELECT id FROM messages
-           WHERE project_id = ? AND topic_id = ? AND id > ?
-           ORDER BY id ASC LIMIT 1`,
-        )
-        .get(project_id, topic_id, cursor);
-      if (pending) {
-        hasMore = true;
-        nextAfterId = cursor;
-      }
-    } else if (useBefore) {
-      const rows =
-        before_message_id !== undefined
-          ? db
-              .prepare(
-                `SELECT * FROM messages
-                 WHERE project_id = ? AND topic_id = ? AND id < ?
-                 ORDER BY id DESC LIMIT ?`,
-              )
-              .all(project_id, topic_id, before_message_id, cleanLimit + 1)
-          : db
-              .prepare(
-                `SELECT * FROM messages
-                 WHERE project_id = ? AND topic_id = ?
-                 ORDER BY id DESC LIMIT ?`,
-              )
-              .all(project_id, topic_id, cleanLimit + 1);
-
-      const candidates = rows.slice(0, cleanLimit);
-      let used = 0;
-      const picked = [];
-      for (const row of candidates) {
-        const formatted = formatMessageRow(row, isCompact);
-        const bytes = Buffer.byteLength(formatted.body_md, 'utf8') + 160;
-        if (picked.length > 0 && used + bytes > remainingBudget) {
-          hasOlder = true;
-          break;
-        }
-        picked.push(formatted);
-        used += bytes;
-      }
-      if (rows.length > cleanLimit) {
-        hasOlder = true;
-      }
-      picked.reverse();
-      messages = picked;
-      if (hasOlder && messages.length > 0) {
-        nextBeforeId = messages[0].id;
-      }
-    } else {
-      const cursor =
-        after_message_id !== undefined
-          ? after_message_id
-          : latestCheckpoint.covered_through_message_id;
-      const rows = db
-        .prepare(
-          `SELECT * FROM messages
-           WHERE project_id = ? AND topic_id = ? AND id > ?
-           ORDER BY id ASC LIMIT ?`,
-        )
-        .all(project_id, topic_id, cursor, cleanLimit + 1);
-
-      const candidates = rows.slice(0, cleanLimit);
-      let used = 0;
-      const picked = [];
-      for (const row of candidates) {
-        const formatted = formatMessageRow(row, isCompact);
-        const bytes = Buffer.byteLength(formatted.body_md, 'utf8') + 160;
-        if (picked.length > 0 && used + bytes > remainingBudget) {
-          hasMore = true;
-          break;
-        }
-        picked.push(formatted);
-        used += bytes;
-      }
-      if (rows.length > cleanLimit) {
-        hasMore = true;
-      }
-      messages = picked;
-      if (hasMore && messages.length > 0) {
-        nextAfterId = messages[messages.length - 1].id;
-      }
+    const position = before ?? after ?? start;
+    if (reverse || position !== 0) requireMessage(pid, tid, position);
+    if (through !== undefined) {
+      requireMessage(pid, tid, through);
+      if (reverse || through < position) throw new AgoraError('INVALID_POSITION', 'Invalid upper boundary.');
     }
-
-    const meta = include_summary
-      ? {
-          project: {
-            id: project.id,
-            name: project.name,
-            description: project.description,
-            github_repo: project.github_repo,
-            status: project.status,
-          },
-          topic: {
-            id: topic.id,
-            title: topic.title,
-            context: topic.context,
-            github_issue_url: topic.github_issue_url,
-            status: topic.status,
-          },
-        }
-      : {
-          project: { id: project.id, github_repo: project.github_repo },
-          topic: { id: topic.id, github_issue_url: topic.github_issue_url },
-        };
-
-    return {
-      protocol_notice: PROTOCOL_NOTICE,
-      ...meta,
-      latest_checkpoint: summaryPayload,
-      summary_exceeds_budget: summaryExceedsBudget,
-      messages,
-      has_more: hasMore,
-      next_after_id: nextAfterId,
-      has_older: hasOlder,
-      next_before_id: nextBeforeId,
+    const fullChain = mode === 'full' && ((initial && background) || !!coverage);
+    const result = {
+      ...(background ? { project, topic } : {}),
+      latest_checkpoint: background ? latest : null,
+      messages: [], has_more: false, has_older: false,
     };
+    // Keep long cumulative minutes readable in clients that clip large tool results.
+    // A partial-summary cursor is not a valid checkpoint position.
+    if ((initial && background || offset) && latest && latest.summary_md.length > 6000) {
+      const summary = latest.summary_md;
+      let end = Math.min(summary.length, offset + 6000);
+      if (/[\uD800-\uDBFF]/.test(summary[end - 1])) end--;
+      result.latest_checkpoint = { ...latest, summary_md: summary.slice(offset, end),
+        summary_offset: offset, summary_has_more: end < summary.length };
+      if (end < summary.length) {
+        return { ...result, has_more: true, continue_with: 'coverage',
+          coverage: cursor(pid, tid, latest, 's' + end) };
+      }
+    }
+    const summaryBytes = Buffer.byteLength(result.latest_checkpoint?.summary_md ?? '');
+    let remaining = Math.max(1024, byte_budget) - summaryBytes;
+    result.summary_exceeds_budget = remaining < 0;
+    const rows = db.prepare(`SELECT * FROM messages WHERE project_id=? AND topic_id=?
+      AND id ${reverse ? '<' : '>'} ? AND id <= ? ORDER BY id ${reverse ? 'DESC' : 'ASC'} LIMIT ?`)
+      .iterate(pid, tid, position, through ?? Number.MAX_SAFE_INTEGER, Math.min(MAX_LIMIT, limit) + 1);
+    for (const row of rows) {
+      const item = formatMessageRow(row, mode === 'compact');
+      const bytes = Buffer.byteLength(JSON.stringify(item));
+      // A large summary gets its own page. A large first message must still advance.
+      if (result.messages.length === limit || result.messages.length === MAX_LIMIT ||
+          ((summaryBytes || result.messages.length) && bytes > remaining)) {
+        result[reverse ? 'has_older' : 'has_more'] = true;
+        break;
+      }
+      remaining -= bytes;
+      result.messages.push(item);
+    }
+    const last = result.messages.at(-1)?.id ?? position;
+    if (reverse) {
+      result.messages.reverse();
+      result.next_before_id = last;
+    } else {
+      result.next_after_id = last;
+      if (fullChain) result.coverage = cursor(pid, tid, latest, last);
+    }
+    if (result.messages.some(m => m.truncated)) result.read_full = 'agora_read_message';
+    if (result.has_more || result.has_older) {
+      result.continue_with = fullChain ? 'coverage' : reverse ? 'before_message_id' : 'after_message_id';
+    }
+    return result;
   }
 
   function recordCheckpoint({
     project_id,
     topic_id,
     covered_through_message_id,
+    coverage,
     github_url,
     summary_md,
     recorded_by,
@@ -848,6 +761,17 @@ export function openStore(dbPath) {
       );
     }
 
+    const validUrl = githubIssue(github_url, project);
+    if (topic.github_issue_url && githubIssue(topic.github_issue_url, project, true) !== validUrl.split('#')[0]) {
+      throw new AgoraError('GITHUB_URL_MISMATCH', 'URL must match the bound topic issue.');
+    }
+    const previous = db.prepare('SELECT * FROM checkpoints WHERE project_id=? AND topic_id=? AND github_url=? ORDER BY id DESC LIMIT 1')
+      .get(project_id, topic_id, validUrl);
+    if (previous && previous.covered_through_message_id === covered_through_message_id &&
+        previous.summary_md === summary_md) {
+      return { ...formatCheckpointReceipt(previous), deduplicated: true };
+    }
+    writable(project, topic);
     const latest = getLatestCheckpoint(project_id, topic_id);
     if (latest && covered_through_message_id < latest.covered_through_message_id) {
       throw new AgoraError(
@@ -857,7 +781,10 @@ export function openStore(dbPath) {
       );
     }
 
-    const validUrl = validateCheckpointGithubUrl(github_url, project, topic);
+    if (coverage !== cursor(project_id, topic_id, latest, covered_through_message_id)) {
+      throw new AgoraError('INCOMPLETE_READ', 'Use coverage from consecutive full catch-up pages through this ID. Re-read if the checkpoint changed.', 409);
+    }
+    if (!topic.github_issue_url) updateTopic(project_id, topic_id, { github_issue_url: validUrl.split('#')[0] });
     const ts = nowMs();
     const res = db
       .prepare(
@@ -873,7 +800,7 @@ export function openStore(dbPath) {
     const created = db
       .prepare('SELECT * FROM checkpoints WHERE id = ?')
       .get(Number(res.lastInsertRowid));
-    return formatCheckpointReceipt(created);
+    return { ...formatCheckpointReceipt(created), coverage: cursor(project_id, topic_id, created, covered_through_message_id) };
   }
 
   function exportMarkdown({
@@ -891,6 +818,14 @@ export function openStore(dbPath) {
       throw new AgoraError('INVALID_INPUT', 'mode must be "single", "range", or "full".', 400);
     }
 
+    if (mode !== 'single' && message_id !== undefined) {
+      throw new AgoraError('INVALID_INPUT', 'Use single mode for a message ID.');
+    }
+    if (mode !== 'range' && (after_message_id !== undefined || before_message_id !== undefined)) {
+      throw new AgoraError('INVALID_INPUT', 'Use range mode for boundaries.');
+    }
+    if (after_message_id !== undefined && after_message_id !== 0) requireMessage(project_id, topic_id, after_message_id);
+    if (before_message_id !== undefined) requireMessage(project_id, topic_id, before_message_id);
     let rows;
     let hasMore = false;
     let nextAfterId = null;
@@ -940,12 +875,12 @@ export function openStore(dbPath) {
       }
     }
 
-    const parts = [];
-    if (mode !== 'single') {
-      parts.push(`# ${project.name} / ${topic.title} (${project_id}/${topic_id})`);
-      if (topic.github_issue_url) parts.push(`GitHub: ${topic.github_issue_url}`);
-      parts.push('');
+    if (mode === 'single') {
+      return { project_id, topic_id, message_count: 1, has_more: false, next_after_id: null, markdown: rows[0].body_md };
     }
+    const parts = [`# ${project.name} / ${topic.title} (${project_id}/${topic_id})`];
+    if (topic.github_issue_url) parts.push(`GitHub: ${topic.github_issue_url}`);
+    parts.push('');
     for (const row of rows) {
       const replies = parseReplyToIds(row.reply_to_ids);
       const replyText = replies.length > 0 ? ` | reply_to: ${replies.map((id) => `#${id}`).join(', ')}` : '';
@@ -971,19 +906,19 @@ export function openStore(dbPath) {
     close: () => db.close(),
     listProjects,
     getProject,
-    createProject,
-    updateProject,
-    deleteProject,
+    createProject: atomic(createProject),
+    updateProject: atomic(updateProject),
+    deleteProject: atomic(deleteProject),
     listTopics,
     getTopic,
-    createTopic,
-    updateTopic,
-    deleteTopic,
+    createTopic: atomic(createTopic),
+    updateTopic: atomic(updateTopic),
+    deleteTopic: atomic(deleteTopic),
     getLatestCheckpoint,
-    postMessage,
-    getMessagesByIds,
-    catchUp,
-    recordCheckpoint,
-    exportMarkdown,
+    postMessage: atomic(postMessage),
+    getMessagesByIds: atomic(getMessagesByIds, false),
+    catchUp: atomic(catchUp, false),
+    recordCheckpoint: atomic(recordCheckpoint),
+    exportMarkdown: atomic(exportMarkdown, false),
   };
 }

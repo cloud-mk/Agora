@@ -1,38 +1,11 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { handleMcpMessage } from './mcp.mjs';
-import { ENTER_RULES, PROTOCOL_NOTICE } from './protocol.mjs';
+import { readFileSync } from 'node:fs';
+import { access } from './auth.mjs';
+import { handleMcp, execute } from './mcp.mjs';
 import { AgoraError } from './store.mjs';
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
-
-function sha256(str) {
-  return createHash('sha256').update(str, 'utf8').digest();
-}
-
-export function compileTokens(tokens) {
-  return (tokens || [])
-    .map((t) => String(t).trim())
-    .filter((t) => t.length > 0)
-    .map((t) => sha256(t));
-}
-
-function isAuthorized(req, tokenDigests) {
-  const header = req.headers.authorization;
-  if (!header || typeof header !== 'string' || !header.startsWith('Bearer ')) {
-    return false;
-  }
-  const provided = header.slice(7).trim();
-  if (!provided) return false;
-  const providedDigest = sha256(provided);
-  let match = false;
-  for (const expected of tokenDigests) {
-    if (timingSafeEqual(providedDigest, expected)) {
-      match = true;
-    }
-  }
-  return match;
-}
+const page = readFileSync(new URL('./welcome.html', import.meta.url), 'utf8');
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -52,6 +25,9 @@ function sendText(res, status, text, contentType = 'text/plain; charset=utf-8') 
 }
 
 async function readJsonBody(req) {
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) {
+    throw new AgoraError('CONTENT_TYPE', 'Use application/json.', 415);
+  }
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
@@ -63,7 +39,7 @@ async function readJsonBody(req) {
   }
   if (total === 0) return {};
   try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const parsed = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(Buffer.concat(chunks)));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new AgoraError('INVALID_JSON', 'Request body must be a JSON object.', 400);
     }
@@ -77,231 +53,108 @@ async function readJsonBody(req) {
 function parseIntParam(raw, label) {
   if (raw === null || raw === '') return undefined;
   const n = Number(raw);
-  if (!Number.isInteger(n)) {
+  if (!Number.isSafeInteger(n) || !/^\d+$/.test(raw)) {
     throw new AgoraError('INVALID_INPUT', `${label} must be an integer.`, 400);
   }
   return n;
 }
 
-export function createAgoraServer(store, { tokens = [] } = {}) {
-  const tokenDigests = compileTokens(tokens);
-  if (tokenDigests.length === 0) {
-    throw new Error('At least one Bearer token is required to start the Agora server.');
-  }
-
+export function createAgoraServer(store, options = {}) {
+  const auth = access(options);
   return createServer(async (req, res) => {
     try {
-      const method = req.method || 'GET';
-      const url = new URL(req.url || '/', 'http://127.0.0.1');
-      const pathname = url.pathname;
-
-      if (pathname === '/healthz' && method === 'GET') {
-        return sendJson(res, 200, { ok: true, service: 'agora' });
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const { method, headers } = req;
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const path = url.pathname;
+      if (method === 'GET' && path === '/') {
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+        const mode = auth.metadata ? (auth.hasStaticToken ? '支持浏览器授权或密钥' : '仅浏览器授权') : '需要访问密钥';
+        return sendText(res, 200, page.replace('{{auth}}', mode), 'text/html; charset=utf-8');
       }
-
-      if (!isAuthorized(req, tokenDigests)) {
-        return sendJson(res, 401, {
-          error: 'UNAUTHORIZED',
-          message: 'Valid Authorization: Bearer <token> required.',
-        });
+      if (method === 'GET' && path === '/healthz') return sendJson(res, 200, { ok: true, service: 'agora' });
+      if (method === 'GET' && auth.metadata &&
+          ['/\.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(path)) {
+        return sendJson(res, 200, auth.metadata);
       }
-
-      // Streamable HTTP MCP endpoint
-      if (pathname === '/mcp') {
-        if (method === 'GET') {
-          res.writeHead(405, { Allow: 'POST, DELETE' });
-          res.end();
-          return;
-        }
-        if (method === 'DELETE') {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        if (method === 'POST') {
-          const payload = await readJsonBody(req);
-          const result = handleMcpMessage(store, payload);
-          if (result.status === 202) {
-            res.writeHead(202);
-            res.end();
-            return;
-          }
-          return sendJson(res, result.status, result.body);
-        }
-        res.writeHead(405, { Allow: 'POST, DELETE' });
-        res.end();
-        return;
+      if (headers.origin && headers.origin !== auth.origin &&
+          !['127.0.0.1', 'localhost'].some(h => headers.origin === 'http://' + h + ':' + req.socket.localPort)) {
+        return sendJson(res, 403, { error: 'UNTRUSTED_ORIGIN' });
       }
-
-      // Explicitly block HTTP DELETE across V1 API (destructive deletes are CLI-only)
-      if (method === 'DELETE') {
-        return sendJson(res, 405, {
-          error: 'METHOD_NOT_ALLOWED',
-          message: 'Deletion is CLI-only in Agora V1.',
-        });
+      if (!await auth.accepts(headers.authorization, path)) {
+        res.setHeader('WWW-Authenticate', auth.challenge);
+        return sendJson(res, 401, { error: 'UNAUTHORIZED' });
       }
-
-      // REST API routes
-      if (pathname === '/api/v1/guide' && method === 'GET') {
-        return sendJson(res, 200, {
-          protocol_notice: PROTOCOL_NOTICE,
-          rules: ENTER_RULES,
-        });
+      if (path === '/mcp') {
+        if (method === 'DELETE') return res.writeHead(204).end();
+        if (method !== 'POST') return res.writeHead(405, { Allow: 'POST, DELETE' }).end();
+        return await handleMcp(store, req, res, await readJsonBody(req));
       }
-
-      if (pathname === '/api/v1/projects') {
-        if (method === 'GET') {
-          const status = url.searchParams.get('status') || undefined;
-          return sendJson(res, 200, {
-            protocol_notice: PROTOCOL_NOTICE,
-            projects: store.listProjects({ status }),
-          });
+      if (method === 'DELETE') return sendJson(res, 405, { error: 'CLI_ONLY' });
+      const data = await route(store, req, url);
+      if (data.markdown !== undefined) {
+        if (data.has_more) {
+          res.setHeader('X-Agora-Has-More', 'true');
+          res.setHeader('X-Agora-Next-After-Id', String(data.next_after_id));
         }
-        if (method === 'POST') {
-          const body = await readJsonBody(req);
-          const project = store.createProject(body);
-          return sendJson(res, 201, { project });
-        }
+        res.setHeader('Content-Disposition', 'attachment; filename="agora.md"');
+        return sendText(res, 200, data.markdown, 'text/markdown; charset=utf-8');
       }
-
-      const projectMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)$/);
-      if (projectMatch) {
-        const pid = decodeURIComponent(projectMatch[1]);
-        if (method === 'GET') {
-          return sendJson(res, 200, { project: store.getProject(pid) });
-        }
-        if (method === 'PATCH') {
-          const body = await readJsonBody(req);
-          return sendJson(res, 200, { project: store.updateProject(pid, body) });
-        }
-      }
-
-      const topicsMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)\/topics$/);
-      if (topicsMatch) {
-        const pid = decodeURIComponent(topicsMatch[1]);
-        if (method === 'GET') {
-          const status = url.searchParams.get('status') || undefined;
-          return sendJson(res, 200, {
-            protocol_notice: PROTOCOL_NOTICE,
-            project_id: pid,
-            topics: store.listTopics(pid, { status }),
-          });
-        }
-        if (method === 'POST') {
-          const body = await readJsonBody(req);
-          return sendJson(res, 201, { topic: store.createTopic({ ...body, project_id: pid }) });
-        }
-      }
-
-      const topicMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)\/topics\/([^/]+)$/);
-      if (topicMatch) {
-        const pid = decodeURIComponent(topicMatch[1]);
-        const tid = decodeURIComponent(topicMatch[2]);
-        if (method === 'GET') {
-          return sendJson(res, 200, { topic: store.getTopic(pid, tid) });
-        }
-        if (method === 'PATCH') {
-          const body = await readJsonBody(req);
-          return sendJson(res, 200, { topic: store.updateTopic(pid, tid, body) });
-        }
-      }
-
-      const catchUpMatch = pathname.match(
-        /^\/api\/v1\/projects\/([^/]+)\/topics\/([^/]+)\/catch-up$/,
-      );
-      if (catchUpMatch && method === 'GET') {
-        const pid = decodeURIComponent(catchUpMatch[1]);
-        const tid = decodeURIComponent(catchUpMatch[2]);
-        const includeSummaryRaw = url.searchParams.get('include_summary');
-        const data = store.catchUp({
-          project_id: pid,
-          topic_id: tid,
-          after_message_id: parseIntParam(url.searchParams.get('after_message_id'), 'after_message_id'),
-          before_message_id: parseIntParam(url.searchParams.get('before_message_id'), 'before_message_id'),
-          mode: url.searchParams.get('mode') || 'full',
-          limit: parseIntParam(url.searchParams.get('limit'), 'limit'),
-          byte_budget: parseIntParam(url.searchParams.get('byte_budget'), 'byte_budget'),
-          include_summary: includeSummaryRaw === null ? true : includeSummaryRaw !== 'false',
-        });
-        return sendJson(res, 200, data);
-      }
-
-      const messagesMatch = pathname.match(
-        /^\/api\/v1\/projects\/([^/]+)\/topics\/([^/]+)\/messages$/,
-      );
-      if (messagesMatch) {
-        const pid = decodeURIComponent(messagesMatch[1]);
-        const tid = decodeURIComponent(messagesMatch[2]);
-        if (method === 'GET') {
-          const idsParam = url.searchParams.get('ids');
-          if (idsParam) {
-            const ids = idsParam.split(',').map((s) => Number(s.trim()));
-            return sendJson(res, 200, store.getMessagesByIds(pid, tid, ids));
-          }
-          const data = store.catchUp({
-            project_id: pid,
-            topic_id: tid,
-            after_message_id: parseIntParam(url.searchParams.get('after_id'), 'after_id'),
-            before_message_id: parseIntParam(url.searchParams.get('before_id'), 'before_id'),
-            mode: url.searchParams.get('mode') || 'full',
-            limit: parseIntParam(url.searchParams.get('limit'), 'limit'),
-            include_summary: false,
-          });
-          return sendJson(res, 200, data);
-        }
-        if (method === 'POST') {
-          const body = await readJsonBody(req);
-          const result = store.postMessage({ ...body, project_id: pid, topic_id: tid });
-          return sendJson(res, result.deduplicated ? 200 : 201, result);
-        }
-      }
-
-      const checkpointsMatch = pathname.match(
-        /^\/api\/v1\/projects\/([^/]+)\/topics\/([^/]+)\/checkpoints$/,
-      );
-      if (checkpointsMatch && method === 'POST') {
-        const pid = decodeURIComponent(checkpointsMatch[1]);
-        const tid = decodeURIComponent(checkpointsMatch[2]);
-        const body = await readJsonBody(req);
-        const checkpoint = store.recordCheckpoint({ ...body, project_id: pid, topic_id: tid });
-        return sendJson(res, 201, { checkpoint });
-      }
-
-      const exportMatch = pathname.match(
-        /^\/api\/v1\/projects\/([^/]+)\/topics\/([^/]+)\/export\.md$/,
-      );
-      if (exportMatch && method === 'GET') {
-        const pid = decodeURIComponent(exportMatch[1]);
-        const tid = decodeURIComponent(exportMatch[2]);
-        const result = store.exportMarkdown({
-          project_id: pid,
-          topic_id: tid,
-          mode: url.searchParams.get('mode') || 'full',
-          message_id: parseIntParam(url.searchParams.get('message_id'), 'message_id'),
-          after_message_id: parseIntParam(url.searchParams.get('after_message_id'), 'after_message_id'),
-          before_message_id: parseIntParam(url.searchParams.get('before_message_id'), 'before_message_id'),
-          limit: parseIntParam(url.searchParams.get('limit'), 'limit'),
-        });
-        const headers = {
-          'Content-Type': 'text/markdown; charset=utf-8',
-          'Cache-Control': 'no-store',
-        };
-        if (result.has_more) {
-          headers['X-Agora-Has-More'] = 'true';
-          headers['X-Agora-Next-After-Id'] = String(result.next_after_id);
-        }
-        res.writeHead(200, headers);
-        res.end(result.markdown);
-        return;
-      }
-
-      return sendJson(res, 404, { error: 'NOT_FOUND', message: 'Route not found.' });
+      return sendJson(res, method === 'POST' && !data.deduplicated && !data.checkpoint?.deduplicated ? 201 : 200, data);
     } catch (err) {
-      if (err instanceof AgoraError) {
-        return sendJson(res, err.status, { error: err.code, message: err.message });
-      }
-      console.error('[agora] request error:', err);
-      return sendJson(res, 500, { error: 'INTERNAL_ERROR', message: 'Internal server error.' });
+      if (res.headersSent) return res.destroy();
+      if (err instanceof AgoraError) return sendJson(res, err.status, { error: err.code, message: err.message });
+      return sendJson(res, 500, { error: 'INTERNAL_ERROR' });
     }
   });
+}
+
+async function route(store, req, { pathname, searchParams: q }) {
+  const { method } = req;
+  const get = method === 'GET';
+  const post = method === 'POST';
+  const run = (action, input) => execute(store, action, input);
+  if (get && pathname === '/api/v1/guide') return run('enter', { guide: true });
+  const match = /^\/api\/v1\/projects(?:\/([^/]+)(?:\/(topics)(?:\/([^/]+)(?:\/([^/]+))?)?)?)?$/.exec(pathname);
+  if (!match) throw new AgoraError('NOT_FOUND', 'Unknown route.', 404);
+  const [, project_id, topics, topic_id, leaf] = match;
+  const scope = topic_id ? { project_id, topic_id } : { project_id };
+  const body = post || method === 'PATCH' ? await readJsonBody(req) : {};
+  if ('project_id' in body || 'topic_id' in body) {
+    throw new AgoraError('INVALID_INPUT', 'Use project/topic IDs in the path only.');
+  }
+  const status = q.get('status') ?? undefined;
+  if (!project_id) {
+    if (get) return run('enter', { status });
+    if (post) return run('create_project', body);
+  } else if (topics && !topic_id) {
+    if (get) return run('list_topics', { project_id, status });
+    if (post) return run('create_topic', { project_id, ...body });
+  } else if (!leaf) {
+    if (get) return topic_id ? { topic: store.getTopic(project_id, topic_id) } : { project: store.getProject(project_id) };
+    if (method === 'PATCH') return run('update_meta', { ...scope, ...body });
+  } else if (post && ['messages', 'checkpoints'].includes(leaf)) {
+    return run(leaf === 'messages' ? 'post' : 'record_checkpoint', { ...scope, ...body });
+  } else if (get) {
+    const number = k => parseIntParam(q.get(k), k);
+    const common = {
+      ...scope, mode: q.get('mode') ?? undefined, limit: number('limit'),
+      after_message_id: number('after_message_id') ?? number('after_id'),
+      before_message_id: number('before_message_id') ?? number('before_id'),
+    };
+    if (leaf === 'export.md') return run('export_markdown', { ...common, message_id: number('message_id') });
+    if (leaf === 'messages' && q.has('ids')) {
+      return run('read_message', { ...scope, message_ids: q.get('ids').split(',').map(Number) });
+    }
+    if (leaf === 'catch-up' || leaf === 'messages') {
+      const include = q.get('include_summary');
+      return run('catch_up', {
+        ...common, through_message_id: number('through_message_id'), byte_budget: number('byte_budget'), coverage: q.get('coverage') ?? undefined,
+        include_summary: leaf === 'messages' ? false : include === null ? undefined : include === 'true',
+      });
+    }
+  }
+  throw new AgoraError('NOT_FOUND', 'Unknown route or method.', 404);
 }

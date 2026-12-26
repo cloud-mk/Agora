@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { backupDatabase, restoreDatabase } from './backup.mjs';
+import { backupDatabase, restoreDatabase, verifyIntegrity } from './backup.mjs';
 import { createAgoraServer } from './http.mjs';
 import { openStore } from './store.mjs';
 
@@ -53,7 +53,8 @@ function printUsage() {
   console.log(`Agora V1 CLI
 Usage:
   node src/cli.mjs serve
-  node src/cli.mjs token generate
+  node src/cli.mjs token generate --out <new-file>
+  node src/cli.mjs verify <db-or-backup>
   node src/cli.mjs project list
   node src/cli.mjs project create <id> --name <name> [--description <md>] [--repo <owner/repo>]
   node src/cli.mjs project update <id> [--name <name>] [--description <md>] [--repo <owner/repo>] [--status active|archived]
@@ -76,7 +77,17 @@ function main() {
   }
 
   if (cmd === 'token' && sub === 'generate') {
-    console.log(randomBytes(32).toString('hex'));
+    const { flags } = parseFlags(rest);
+    const token = randomBytes(32).toString('hex');
+    if (typeof flags.out !== 'string') throw new Error('Use --out <new-file> to avoid printing credentials.');
+    writeFileSync(flags.out, token + '\n', { flag: 'wx', mode: 0o600 });
+    return;
+  }
+
+  if (cmd === 'verify') {
+    if (!sub) throw new Error('Specify a database or snapshot path.');
+    verifyIntegrity(resolve(sub));
+    console.log('OK');
     return;
   }
 
@@ -86,12 +97,12 @@ function main() {
     const host = process.env.AGORA_HOST || '127.0.0.1';
     const port = Number(process.env.AGORA_PORT || 4140);
     const tokens = loadTokens();
-    if (tokens.length === 0) {
-      console.error('Error: Set AGORA_TOKEN, AGORA_TOKENS, or AGORA_TOKEN_FILE before starting.');
-      process.exit(1);
-    }
+    if (!['127.0.0.1', '::1', 'localhost'].includes(host)) throw new Error('Use a loopback listener behind HTTPS.');
     const store = openStore(dbPath);
-    const server = createAgoraServer(store, { tokens });
+    const server = createAgoraServer(store, {
+      tokens, publicUrl: process.env.AGORA_PUBLIC_URL, issuer: process.env.AGORA_ISSUER,
+      jwksUrl: process.env.AGORA_JWKS_URL, subject: process.env.AGORA_SUBJECT,
+    });
     server.listen(port, host, () => {
       console.error(`[agora] listening on http://${host}:${port} (db: ${dbPath})`);
     });
@@ -222,6 +233,7 @@ function main() {
 }
 
 try {
+  process.umask(0o077);
   main();
 } catch (err) {
   console.error(`[agora] error: ${err instanceof Error ? err.message : String(err)}`);
