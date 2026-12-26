@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { Readable, PassThrough } from 'node:stream';
+import { bridge } from '../src/agora-bridge.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { after, before, test } from 'node:test';
+import { afterEach, beforeEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
@@ -28,10 +29,13 @@ async function mcpCall(method, params, id = 1, token = TOKEN_A) {
     },
     body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
   });
-  return { status: res.status, json: res.status === 202 ? null : await res.json() };
+  const json = res.status === 202 ? null : await res.json();
+  const data = method === 'tools/call' && json?.result && !json.result.isError
+    ? JSON.parse(json.result.content[0].text) : null;
+  return { status: res.status, json, data };
 }
 
-before(async () => {
+beforeEach(async () => {
   workDir = mkdtempSync(join(tmpdir(), 'agora-test-'));
   dbPath = join(workDir, 'data', 'agora.sqlite');
   store = openStore(dbPath);
@@ -41,7 +45,7 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${addr.port}`;
 });
 
-after(async () => {
+afterEach(async () => {
   if (server) await new Promise((resolve) => server.close(resolve));
   if (store) store.close();
   if (workDir && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
@@ -83,6 +87,7 @@ test('auth, healthz, token rotation, and HTTP DELETE block', async () => {
     headers: {
       Authorization: `Bearer ${TOKEN_A}`,
       'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
     },
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
   });
@@ -90,13 +95,13 @@ test('auth, healthz, token rotation, and HTTP DELETE block', async () => {
 });
 
 test('MCP initialize, version negotiation, concise instructions, and tool list', async () => {
-  const initSupported = await mcpCall('initialize', { protocolVersion: '2025-06-18' }, 10);
+  const initSupported = await mcpCall('initialize', { capabilities: {}, clientInfo: { name: 'test', version: '1' }, protocolVersion: '2025-06-18' }, 10);
   assert.equal(initSupported.status, 200);
   assert.equal(initSupported.json.result.protocolVersion, '2025-06-18');
   assert.equal(initSupported.json.result.instructions, INITIALIZE_INSTRUCTIONS);
   assert.ok(INITIALIZE_INSTRUCTIONS.length < 450, 'instructions should stay ultra-concise');
 
-  const initUnsupported = await mcpCall('initialize', { protocolVersion: '2099-99-99' }, 12);
+  const initUnsupported = await mcpCall('initialize', { capabilities: {}, clientInfo: { name: 'test', version: '1' }, protocolVersion: '2099-99-99' }, 12);
   assert.equal(initUnsupported.status, 200);
   assert.equal(initUnsupported.json.result.protocolVersion, '2025-11-25');
 
@@ -141,7 +146,7 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
 
   // agora_enter omits full description
   const enter = await mcpCall('tools/call', { name: 'agora_enter', arguments: {} });
-  const enterData = enter.json.result.structuredContent;
+  const enterData = enter.data;
   assert.equal(enterData.protocol_notice, PROTOCOL_NOTICE);
   const alphaSummary = enterData.projects.find((p) => p.id === 'alpha');
   assert.equal(alphaSummary.description, undefined);
@@ -159,8 +164,8 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
       idempotency_key: 'k-1',
     },
   });
-  const msg1 = post1.json.result.structuredContent.message;
-  assert.equal(post1.json.result.structuredContent.deduplicated, false);
+  const msg1 = post1.data.message;
+  assert.equal(post1.data.deduplicated, false);
   assert.equal(msg1.body_md, undefined, 'write receipt must omit body_md');
   assert.equal(msg1.body_bytes, Buffer.byteLength(md, 'utf8'));
 
@@ -169,7 +174,7 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
     name: 'agora_read_message',
     arguments: { project_id: 'alpha', topic_id: 'v1', message_ids: [msg1.id] },
   });
-  assert.equal(read1.json.result.structuredContent.messages[0].body_md, md);
+  assert.equal(read1.data.messages[0].body_md, md);
 
   const post1Dup = await mcpCall('tools/call', {
     name: 'agora_post',
@@ -181,8 +186,8 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
       idempotency_key: 'k-1',
     },
   });
-  assert.equal(post1Dup.json.result.structuredContent.deduplicated, true);
-  assert.equal(post1Dup.json.result.structuredContent.message.id, msg1.id);
+  assert.equal(post1Dup.data.deduplicated, true);
+  assert.equal(post1Dup.data.message.id, msg1.id);
 
   // Cross-project reply_to rejected
   const badReply = await mcpCall('tools/call', {
@@ -207,6 +212,8 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
 });
 
 test('checkpoints, URL validation, >= correction, never-truncate summary, compact & paging', async () => {
+  store.createProject({ id: 'beta', name: 'Beta', github_repo: 'owner/beta' });
+  store.createTopic({ project_id: 'beta', id: 'v1', title: 'Beta', github_issue_url: 'https://github.com/owner/beta/issues/42' });
   const m1 = store.postMessage({
     project_id: 'beta',
     topic_id: 'v1',
@@ -272,6 +279,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
     project_id: 'beta',
     topic_id: 'v1',
     covered_through_message_id: m2.id,
+    coverage: store.catchUp({ project_id: 'beta', topic_id: 'v1', limit: 2 }).coverage,
     github_url: 'https://github.com/owner/beta/issues/42#issuecomment-100',
     summary_md: 'Cumulative summary v1',
     recorded_by: 'A',
@@ -285,6 +293,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
     project_id: 'beta',
     topic_id: 'v1',
     covered_through_message_id: m2.id,
+    coverage: cp1.coverage,
     github_url: 'https://github.com/owner/beta/issues/42#issuecomment-101',
     summary_md: 'S'.repeat(1600),
     recorded_by: 'A',
@@ -354,32 +363,23 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
 });
 
 test('stdio bridge outputs only valid JSON-RPC on stdout', async () => {
-  const bridge = spawn(process.execPath, ['src/agora-bridge.mjs', baseUrl], {
-    env: { ...process.env, AGORA_TOKEN: TOKEN_A },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  bridge.stdout.setEncoding('utf8');
-  bridge.stdout.on('data', (chunk) => {
-    stdout += chunk;
-  });
-
-  bridge.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n');
-  bridge.stdin.write(
+  const output = new PassThrough();
+  const input = Readable.from([
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n',
     JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'agora_enter', arguments: {} } }) + '\n',
-  );
-  bridge.stdin.end();
-
-  await new Promise((resolve) => bridge.on('close', resolve));
+  ]);
+  await bridge(input, output, baseUrl, TOKEN_A);
+  const stdout = output.read().toString();
   const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
   assert.equal(lines.length, 2);
   const parsed = lines.map((l) => JSON.parse(l));
   assert.equal(parsed[0].id, 1);
   assert.equal(parsed[1].id, 2);
-  assert.ok(Array.isArray(parsed[1].result.structuredContent.projects));
+  assert.ok(Array.isArray(JSON.parse(parsed[1].result.content[0].text).projects));
 });
 
 test('backup and restore round-trip with integrity and safe overwrite', () => {
+  for (const id of ['alpha', 'beta']) store.createProject({ id, name: id });
   const backupFile = join(workDir, 'backup', 'agora.sqlite');
   const res = backupDatabase(dbPath, backupFile);
   assert.equal(existsSync(res.backup_path), true);

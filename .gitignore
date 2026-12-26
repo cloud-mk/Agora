@@ -7,3 +7,10 @@ tmp-smoke/
 .env
 *.token
 node_modules/
+*.sqlite-journal
+*.db
+*.db-*
+.env.*
+!.env.example
+*.log
+token

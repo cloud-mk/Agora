@@ -1,353 +1,114 @@
-import { ENTER_RULES, INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE } from './protocol.mjs';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { z } from 'zod';
+import { INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE, ENTER_RULES, GUIDE } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
 
-const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
-const DEFAULT_PROTOCOL_VERSION = '2025-11-25';
+const slug = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
+const room = { project_id: slug, topic_id: slug };
+const id = z.int().positive();
+const bounds = { after_message_id: z.int().nonnegative().optional(), before_message_id: id.optional() };
+const text = z.string().min(1);
+const repo = text.nullable().optional();
+const optional = z.string().optional();
+const projectStatus = z.enum(['active', 'archived']).optional();
+const topicStatus = z.enum(['open', 'closed']).optional();
+const receipt = ({ id, project_id, status }) => ({ id, project_id, status });
 
-const str = (description) => ({ type: 'string', description });
-const int = (description, extra = {}) => ({ type: 'integer', description, ...extra });
-
-const TOOL_DEFS = [
-  {
-    name: 'agora_enter',
-    description: 'Start here. Returns concise meeting rules and active project summaries.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Optional project slug to filter.'),
-      },
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  },
-  {
-    name: 'agora_list_topics',
-    description: 'List topics in a project with checkpoint IDs and unarchived message counts.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        status: { type: 'string', enum: ['open', 'closed'], description: 'Optional filter.' },
-      },
-      required: ['project_id'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  },
-  {
-    name: 'agora_catch_up',
-    description:
-      'Load latest cumulative summary plus messages after checkpoint (or recent history if no checkpoint).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('Topic slug.'),
-        after_message_id: int('Fetch messages strictly after this ID.', { minimum: 0 }),
-        before_message_id: int('Fetch older messages strictly before this ID.', { minimum: 1 }),
-        mode: {
-          type: 'string',
-          enum: ['full', 'compact'],
-          description: 'full (default) or compact preview (400 chars).',
-        },
-        limit: int('Max messages (1-100, default 20).', { minimum: 1, maximum: 100 }),
-        byte_budget: int('Soft response byte budget (default 32768).', { minimum: 1024 }),
-        include_summary: {
-          type: 'boolean',
-          description: 'Set false on pagination calls to skip resending summary.',
-        },
-      },
-      required: ['project_id', 'topic_id'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  },
-  {
-    name: 'agora_read_message',
-    description: 'Read full lossless Markdown for specific message IDs within a topic.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('Topic slug.'),
-        message_ids: {
-          type: 'array',
-          items: { type: 'integer', minimum: 1 },
-          minItems: 1,
-          maxItems: 20,
-          description: 'Message IDs to retrieve.',
-        },
-      },
-      required: ['project_id', 'topic_id', 'message_ids'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  },
-  {
-    name: 'agora_post',
-    description: 'Post verbatim Markdown to a topic. Then summarize conclusions to the user and stop.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('Topic slug.'),
-        author_name: str('Session display name.'),
-        body_md: str('Verbatim Markdown content.'),
-        reply_to_ids: {
-          type: 'array',
-          items: { type: 'integer', minimum: 1 },
-          description: 'Optional referenced message IDs in this topic.',
-        },
-        client_hint: str('Optional client label (e.g. Codex, Antigravity).'),
-        idempotency_key: str('Optional key to prevent duplicate posts on retry.'),
-      },
-      required: ['project_id', 'topic_id', 'author_name', 'body_md'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  },
-  {
-    name: 'agora_create_project',
-    description: 'Create a project. github_repo may be omitted for greenfield brainstorming.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: str('Slug (lowercase letters, digits, ., _, -).'),
-        name: str('Display name.'),
-        description: str('Optional Markdown background and constraints.'),
-        github_repo: {
-          anyOf: [str('owner/repo'), { type: 'null' }],
-          description: 'Optional GitHub repo.',
-        },
-      },
-      required: ['id', 'name'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  },
-  {
-    name: 'agora_create_topic',
-    description: 'Create a discussion topic inside a project.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        id: str('Topic slug (unique within project).'),
-        title: str('Topic title.'),
-        context: str('Optional Markdown scope/goal.'),
-        github_issue_url: {
-          anyOf: [str('https://github.com/owner/repo/issues/123'), { type: 'null' }],
-          description: 'Optional target GitHub Issue URL.',
-        },
-      },
-      required: ['project_id', 'id', 'title'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  },
-  {
-    name: 'agora_update_meta',
-    description: 'Update project or topic metadata, GitHub links, or status.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('If set, updates this topic; otherwise updates the project.'),
-        name: str('New project name.'),
-        title: str('New topic title.'),
-        description: str('New project description.'),
-        context: str('New topic context.'),
-        github_repo: {
-          anyOf: [str('owner/repo'), { type: 'null' }],
-          description: 'Bound GitHub repo.',
-        },
-        github_issue_url: {
-          anyOf: [str('https://github.com/...'), { type: 'null' }],
-          description: 'Bound GitHub Issue URL.',
-        },
-        status: {
-          type: 'string',
-          enum: ['active', 'archived', 'open', 'closed'],
-          description: 'Project: active/archived; Topic: open/closed.',
-        },
-      },
-      required: ['project_id'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  },
-  {
-    name: 'agora_record_checkpoint',
-    description:
-      'Record a checkpoint only AFTER archiving the cumulative summary to GitHub. Allows >= previous ID for corrections.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('Topic slug.'),
-        covered_through_message_id: int('Latest message ID included in summary.', { minimum: 1 }),
-        github_url: str('Archived GitHub Issue or comment URL.'),
-        summary_md: str('Self-contained cumulative Markdown summary.'),
-        recorded_by: str('Session display name.'),
-      },
-      required: [
-        'project_id',
-        'topic_id',
-        'covered_through_message_id',
-        'github_url',
-        'summary_md',
-        'recorded_by',
-      ],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  },
-  {
-    name: 'agora_export_markdown',
-    description: 'Export verbatim Markdown for a single message, ID range, or full topic.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        project_id: str('Project slug.'),
-        topic_id: str('Topic slug.'),
-        mode: { type: 'string', enum: ['single', 'range', 'full'], description: 'Export mode.' },
-        message_id: int('Required when mode="single".', { minimum: 1 }),
-        after_message_id: int('Range start (exclusive).', { minimum: 0 }),
-        before_message_id: int('Range end (exclusive).', { minimum: 1 }),
-        limit: int('Max messages (default 200).', { minimum: 1, maximum: 1000 }),
-      },
-      required: ['project_id', 'topic_id'],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  },
-];
-
-function callTool(store, name, args = {}) {
-  switch (name) {
-    case 'agora_enter':
-      return {
-        protocol_notice: PROTOCOL_NOTICE,
-        rules: ENTER_RULES,
-        projects: store.listProjects({ projectId: args.project_id }),
-      };
-    case 'agora_list_topics':
-      return {
-        protocol_notice: PROTOCOL_NOTICE,
-        project_id: args.project_id,
-        topics: store.listTopics(args.project_id, { status: args.status }),
-      };
-    case 'agora_catch_up':
-      return store.catchUp(args);
-    case 'agora_read_message':
-      return store.getMessagesByIds(args.project_id, args.topic_id, args.message_ids);
-    case 'agora_post': {
-      const result = store.postMessage(args);
-      return {
-        ...result,
-        next_step: 'Report substantive conclusions and post result to the user, then stop.',
-      };
-    }
-    case 'agora_create_project':
-      return { project: store.createProject(args) };
-    case 'agora_create_topic':
-      return { topic: store.createTopic(args) };
-    case 'agora_update_meta': {
-      if (args.topic_id) {
-        const topic = store.updateTopic(args.project_id, args.topic_id, {
-          title: args.title,
-          context: args.context,
-          github_issue_url: args.github_issue_url,
-          status: args.status,
-        });
-        return { topic };
-      }
-      const project = store.updateProject(args.project_id, {
-        name: args.name,
-        description: args.description,
-        github_repo: args.github_repo,
-        status: args.status,
-      });
-      return { project };
-    }
-    case 'agora_record_checkpoint':
-      return { checkpoint: store.recordCheckpoint(args) };
-    case 'agora_export_markdown':
-      return store.exportMarkdown(args);
-    default:
-      throw new AgoraError('UNKNOWN_TOOL', `Unknown tool: ${name}`, 404);
-  }
+function tool(description, fields, run, write = false) {
+  return { description, schema: z.strictObject(fields), run, write };
 }
 
-export function handleMcpMessage(store, message) {
-  if (!message || typeof message !== 'object' || Array.isArray(message)) {
-    return {
-      status: 400,
-      body: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
-    };
-  }
-  const { id, method, params } = message;
-  if (message.jsonrpc !== '2.0' || typeof method !== 'string') {
-    return {
-      status: 400,
-      body: { jsonrpc: '2.0', id: id ?? null, error: { code: -32600, message: 'Invalid Request' } },
-    };
-  }
-  // JSON-RPC notifications have no id
-  if (id === undefined) {
-    return { status: 202, body: null };
-  }
+const actions = {
+  enter: tool('Start here. Active projects and ground rules. guide=true for archive instructions.', {
+    project_id: slug.optional(), status: projectStatus, guide: z.boolean().optional(),
+  }, (s, a) => ({
+    protocol_notice: PROTOCOL_NOTICE, rules: a.guide ? GUIDE : ENTER_RULES,
+    projects: s.listProjects({ projectId: a.project_id, status: a.status ?? (a.project_id ? undefined : 'active') })
+      .map(({ id, name, topic_count }) => ({ id, name, topic_count })),
+  })),
+  list_topics: tool('Find a topic and pending counts.', { project_id: slug, status: topicStatus },
+    (s, a) => ({ topics: s.listTopics(a.project_id, a) })),
+  catch_up: tool('New session: omit cursors. Pass coverage for next full page, or after_message_id for deltas. Compact is preview only.', {
+    ...room, ...bounds, through_message_id: id.optional(), coverage: text.optional(), mode: z.enum(['full', 'compact']).optional(),
+    limit: id.max(100).optional(), byte_budget: id.optional(), include_summary: z.boolean().optional(),
+  }, (s, a) => s.catchUp(a)),
+  read_message: tool('Read 1–20 original messages.', { ...room, message_ids: z.array(id).min(1).max(20) },
+    (s, a) => s.getMessagesByIds(a.project_id, a.topic_id, a.message_ids)),
+  post: tool('Publish only when explicitly asked. Reuse idempotency_key on retry. Report the result and message ID to the host.', {
+    ...room, author_name: text, body_md: text, client_hint: optional, reply_to_ids: z.array(id).max(100).optional(),
+    idempotency_key: text.max(128).optional(),
+  }, (s, a) => ({ ...s.postMessage(a), next: 'Report the result and message ID to the host.' }), true),
+  create_project: tool('Create a project. github_repo is optional owner/repo.', {
+    id: slug, name: text, description: optional, github_repo: repo,
+  }, (s, a) => ({ project: receipt(s.createProject(a)) }), true),
+  create_topic: tool('Open a topic, optionally bind its GitHub Issue.', {
+    project_id: slug, id: slug, title: text, context: optional, github_issue_url: repo,
+  }, (s, a) => ({ topic: receipt(s.createTopic(a)) }), true),
+  update_meta: tool('Edit project, or specify topic_id to edit topic only.', {
+    project_id: slug, topic_id: slug.optional(), name: optional, description: optional, github_repo: repo,
+    title: optional, context: optional, github_issue_url: repo,
+    status: z.enum(['active', 'archived', 'open', 'closed']).optional(),
+  }, (s, { project_id, topic_id, ...fields }) => {
+    const allowed = topic_id ? ['title', 'context', 'github_issue_url', 'status'] : ['name', 'description', 'github_repo', 'status'];
+    if (Object.keys(fields).some(k => !allowed.includes(k))) throw new AgoraError('INVALID_INPUT', 'Do not mix project and topic edits.');
+    return topic_id ? { topic: receipt(s.updateTopic(project_id, topic_id, fields)) }
+      : { project: receipt(s.updateProject(project_id, fields)) };
+  }, true),
+  record_checkpoint: tool('After GitHub archival only. Use full-page coverage and next_after_id. Retry with existing URL.', {
+    ...room, covered_through_message_id: id, coverage: text, github_url: text, summary_md: text, recorded_by: text,
+  }, (s, a) => ({ checkpoint: s.recordCheckpoint(a) }), true),
+  export_markdown: tool('Markdown. Single by ID, range, or whole topic. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
+    ...room, mode: z.enum(['single', 'range', 'full']).optional(), message_id: id.optional(), ...bounds, limit: id.max(1000).optional(),
+  }, (s, a) => s.exportMarkdown(a)),
+};
 
-  const ok = (result) => ({ status: 200, body: { jsonrpc: '2.0', id, result } });
-  const rpcError = (code, msg) => ({
-    status: 200,
-    body: { jsonrpc: '2.0', id, error: { code, message: msg } },
+export function execute(store, action, input) {
+  if (!Object.hasOwn(actions, action)) throw new AgoraError('UNKNOWN_TOOL', 'Unknown operation.', 404);
+  const { schema, run } = actions[action];
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new AgoraError('INVALID_INPUT', 'Check ' + (issue.path.join('.') || 'fields') + ' (' + issue.code + ').');
+  }
+  return run(store, parsed.data);
+}
+
+const tools = Object.entries(actions).map(([key, { description, schema, write }]) => {
+  const { $schema, ...inputSchema } = z.toJSONSchema(schema, { target: 'draft-7' });
+  return {
+    name: 'agora_' + key, description, inputSchema,
+    annotations: { readOnlyHint: !write, destructiveHint: false, openWorldHint: false },
+  };
+});
+
+export async function handleMcp(store, req, res, payload) {
+  const server = new Server({ name: 'agora', version: '1.1.0' }, {
+    capabilities: { tools: {}, resources: {} }, instructions: INITIALIZE_INSTRUCTIONS,
   });
-
-  if (method === 'initialize') {
-    const requested = params?.protocolVersion;
-    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
-      ? requested
-      : DEFAULT_PROTOCOL_VERSION;
-    return ok({
-      protocolVersion,
-      capabilities: { tools: {} },
-      serverInfo: { name: 'agora', version: '0.1.0' },
-      instructions: INITIALIZE_INSTRUCTIONS,
-    });
-  }
-
-  if (method === 'ping') {
-    return ok({});
-  }
-
-  if (method === 'tools/list') {
-    return ok({ tools: TOOL_DEFS });
-  }
-
-  if (method === 'tools/call') {
-    if (!params || typeof params !== 'object' || typeof params.name !== 'string') {
-      return rpcError(-32602, 'Invalid params: tool name required.');
-    }
-    const args = params.arguments ?? {};
-    if (typeof args !== 'object' || Array.isArray(args)) {
-      return rpcError(-32602, 'Invalid params: arguments must be an object.');
-    }
+  const uri = 'agora://guide/full';
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({
+    resources: [{ uri, name: 'Agora meeting guide', mimeType: 'text/plain' }],
+  }));
+  server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
+    if (params.uri !== uri) throw new McpError(ErrorCode.InvalidParams, 'Unknown Agora resource.');
+    return { contents: [{ uri, mimeType: 'text/plain', text: GUIDE.join('\n') }] };
+  });
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
     try {
-      const data = callTool(store, params.name, args);
-      return ok({
-        content: [{ type: 'text', text: JSON.stringify(data) }],
-        structuredContent: data,
-      });
+      if (!params.name.startsWith('agora_')) throw new AgoraError('UNKNOWN_TOOL', 'Unknown tool.');
+      const result = execute(store, params.name.slice(6), params.arguments ?? {});
+      // One portable representation. Some clients feed both structuredContent and text to the model.
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     } catch (err) {
-      const messageText = err instanceof Error ? err.message : 'Tool execution failed.';
-      const code = err instanceof AgoraError ? err.code : 'INTERNAL_ERROR';
-      return ok({
-        isError: true,
-        content: [{ type: 'text', text: `${code}: ${messageText}` }],
-      });
+      const message = err instanceof AgoraError ? err.code + ': ' + err.message : 'Internal error.';
+      return { isError: true, content: [{ type: 'text', text: message }] };
     }
-  }
-
-  return rpcError(-32601, `Method not found: ${method}`);
+  });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  res.once('close', () => void server.close());
+  await server.connect(transport);
+  await transport.handleRequest(req, res, payload);
 }

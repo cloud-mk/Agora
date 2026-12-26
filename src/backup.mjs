@@ -1,11 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-function verifyIntegrity(filePath) {
+export function verifyIntegrity(filePath) {
   const checkDb = new DatabaseSync(filePath, { readOnly: true });
   try {
+    const tables = checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
+    if (!['projects', 'topics', 'messages', 'checkpoints'].every(t => tables.includes(t)) ||
+        checkDb.prepare('PRAGMA foreign_key_check').get()) {
+      throw new Error('Expected an intact Agora database.');
+    }
     const row = checkDb.prepare('PRAGMA integrity_check').get();
     if (!row || row.integrity_check !== 'ok') {
       throw new Error(`SQLite integrity check failed for ${filePath}`);
@@ -21,6 +26,13 @@ export function backupDatabase(dbPath, outPath) {
   if (!existsSync(srcPath)) {
     throw new Error(`Source database not found: ${srcPath}`);
   }
+  const src = statSync(srcPath, { bigint: true });
+  const dest = statSync(destPath, { bigint: true, throwIfNoEntry: false });
+  if ((dest && dest.dev === src.dev && dest.ino === src.ino) || srcPath.toLowerCase() === destPath.toLowerCase() || ['-wal', '-shm', '-journal'].some(suffix =>
+    existsSync(destPath + suffix) || destPath.toLowerCase().endsWith(suffix))) {
+    throw new Error('Choose a separate, inactive snapshot path.');
+  }
+  verifyIntegrity(srcPath);
   const destDir = dirname(destPath);
   mkdirSync(destDir, { recursive: true });
 
@@ -37,13 +49,13 @@ export function backupDatabase(dbPath, outPath) {
     // Seal snapshot in DELETE journal mode so no WAL/SHM sidecars are required.
     stageDb = new DatabaseSync(stagePath);
     stageDb.exec('PRAGMA journal_mode = DELETE;');
-    const row = stageDb.prepare('PRAGMA integrity_check').get();
-    if (!row || row.integrity_check !== 'ok') {
-      throw new Error('Snapshot integrity check failed.');
+    if (stageDb.prepare('PRAGMA journal_mode').get().journal_mode !== 'delete') {
+      throw new Error('Unable to seal snapshot.');
     }
     stageDb.close();
     stageDb = null;
 
+    verifyIntegrity(stagePath);
     renameSync(stagePath, destPath);
     return { backup_path: destPath };
   } catch (err) {
@@ -67,7 +79,8 @@ export function restoreDatabase(backupPath, targetDataDir) {
   }
 
   verifyIntegrity(srcPath);
-  mkdirSync(targetDir, { recursive: true });
+  mkdirSync(dirname(targetDir), { recursive: true });
+  mkdirSync(targetDir, { mode: 0o700 });
   const targetDbPath = join(targetDir, 'agora.sqlite');
 
   let srcDb;
@@ -82,7 +95,7 @@ export function restoreDatabase(backupPath, targetDataDir) {
     return { restored_dir: targetDir, db_path: targetDbPath };
   } catch (err) {
     if (srcDb) srcDb.close();
-    rmSync(targetDir, { recursive: true, force: true });
+    rmSync(targetDbPath, { force: true });
     throw err;
   }
 }
