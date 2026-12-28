@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "sites": {
+    "home": { "origin": "https://room.example.org", "tokenEnv": "AGORA_RT_HOME_TOKEN" }
+  },
+  "agents": {
+    "codex": { "launcher": "codex", "model": null },
+    "hermes": { "launcher": "hermes", "model": null, "provider": null },
+    "agy": { "launcher": "agy", "model": null }
+  },
+  "chair": "codex",
+  "timeoutMs": { "answer": 240000, "review": 240000, "summary": 180000, "run": 900000 }
+}
