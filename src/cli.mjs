@@ -59,6 +59,8 @@ Usage:
   node src/cli.mjs serve
   node src/cli.mjs token generate --out <new-file>
   node src/cli.mjs verify <db-or-backup>
+  node src/cli.mjs oauth list
+  node src/cli.mjs oauth revoke <client_id>
   node src/cli.mjs project list
   node src/cli.mjs project create <id> --name <name> [--description <md>] [--repo <owner/repo>]
   node src/cli.mjs project update <id> [--name <name>] [--description <md>] [--repo <owner/repo>] [--status active|archived]
@@ -126,6 +128,19 @@ function main() {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    return;
+  }
+
+  if (cmd === 'oauth') {
+    const { positional, flags } = parseFlags(rest);
+    if (!((sub === 'list' && positional.length === 0) || (sub === 'revoke' && positional.length === 1))) {
+      throw new Error('Usage: oauth list | oauth revoke <client_id> [--db <path>]');
+    }
+    const store = openStore(getDbPath(flags));
+    try {
+      console.log(JSON.stringify(sub === 'list' ? { clients: store.oauth.listClients() }
+        : store.oauth.revokeClient(positional[0]), null, 2));
+    } finally { store.close(); }
     return;
   }
 

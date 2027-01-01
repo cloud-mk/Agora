@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -91,6 +91,17 @@ export function restoreDatabase(backupPath, targetDataDir) {
     srcDb.close();
     srcDb = null;
 
+    // A restored snapshot must not resurrect credentials revoked since backup.
+    // Discussion data and the cursor key are preserved; OAuth is reauthorized.
+    const restoredDb = new DatabaseSync(targetDbPath);
+    try {
+      const tables = restoredDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
+      restoredDb.exec('BEGIN IMMEDIATE');
+      if (tables.includes('oauth_grants')) restoredDb.exec('DELETE FROM oauth_grants');
+      if (tables.includes('oauth_clients')) restoredDb.exec('DELETE FROM oauth_clients');
+      restoredDb.exec('COMMIT');
+    } finally { restoredDb.close(); }
+    if (process.platform !== 'win32') chmodSync(targetDbPath, 0o600);
     verifyIntegrity(targetDbPath);
     return { restored_dir: targetDir, db_path: targetDbPath };
   } catch (err) {

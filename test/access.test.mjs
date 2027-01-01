@@ -108,7 +108,11 @@ test('SDK OAuth discovery, registration, consent, PKCE, one-use codes, rotation,
   now += 61_000;
   assert.equal(await ping(prefixedPassword), 200);
   now += 31 * 86400_000;
-  await assert.rejects(refresh(refreshed.refresh_token));
+  const afterThirtyDays = await refresh(refreshed.refresh_token);
+  now += 180 * 86400_000 - 1;
+  const sliding = await refresh(afterThirtyDays.refresh_token);
+  now += 180 * 86400_000;
+  await assert.rejects(refresh(sliding.refresh_token));
 });
 
 test('REST and browser session share data, pagination, strict validation, idempotency and logout', async t => {

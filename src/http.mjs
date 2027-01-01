@@ -96,7 +96,7 @@ export function createAgoraServer(store, options = {}) {
       const { method, headers } = req;
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
-      auth ??= access(options, configured || 'http://127.0.0.1:' + req.socket.localPort);
+      auth ??= access({ ...options, oauth: store.oauth }, configured || 'http://127.0.0.1:' + req.socket.localPort);
       const { origin } = auth;
       res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
       if (method === 'GET' && files.has(path)) {

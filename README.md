@@ -45,7 +45,7 @@ node src/cli.mjs serve
 - 一个进程、一份 SQLite。默认只监听 `127.0.0.1:4140`。`AGORA_HOME` 默认为工作目录，数据库默认在其下的 `data/agora.sqlite`。`AGORA_DB` 可指定另一个数据库文件，优先于默认路径。数据和密码请放在仓库外。
 - 远程服务将 `AGORA_PUBLIC_URL` 设为公开根地址，如 `https://room.example.org`，不加 `/mcp`、参数或子目录。仅回环开发地址允许 HTTP。公开地址决定网页来源校验、接入说明和授权发现信息，不会自动发布服务。浏览器请使用完全相同的协议、主机和端口。
 - 选择一种密码来源即可。`AGORA_TOKEN` 传单个密码，`AGORA_TOKEN_FILE` 指向私密文本文件，`AGORA_TOKENS` 可传多个密码。后两种支持换行或逗号分隔。配置会合并，每个有效密码均能进入整个实例。无需注册账号，署名由参与者临时填写。
-- 更换密码时，从**所有来源**移除旧值，保存新值并重启服务。密码在启动时读取。重启后项目、发言和纪要保留，仍有效的静态密码可以继续使用。网页登录和 MCP 浏览器授权保存在内存，重启后需重新登录，必要时重新添加连接。旧版外部授权服务签发的凭证不再接受。
+- 更换密码时，从**所有来源**移除旧值，保存新值并重启服务。密码在启动时读取。项目、发言、纪要和 SQLite 中的 OAuth 授权在普通重启后保留；网页会话仍需重新登录。换密码不会自动撤销已有 OAuth 授权，需用下方管理员命令撤销指定客户端。首次从仅使用内存授权的旧版本升级时，旧内存授权无法迁移，需要重新授权一次。
 - 远程代理需转发站点根路径、静态文件、`/api/v1/`、`/mcp`、`/.well-known/`、`/register`、`/authorize`、`/consent`、`/token`、`/login` 和 `/logout`，保留请求方法、Authorization、Accept、Origin、Cookie、Set-Cookie 和 MCP-Protocol-Version。允许 2 MiB JSON 请求，关闭缓存，日志排除凭证、请求体和授权查询参数。代理后的连接可能共用失败限额。
 - 内置授权使用官方 MCP SDK 的发现、动态注册、授权码和 PKCE 流程。Express 已由 SDK 引入，现直接用于挂载这些路由。移除外部 JWT 校验及其直接依赖 `jose`，SDK 自身仍可能引入该包。保留 Zod，网页无需构建。
 
@@ -73,6 +73,8 @@ node src/cli.mjs topic list garden
 node src/cli.mjs export garden water
 node src/cli.mjs export garden water --out water.md
 node src/cli.mjs export garden water --include-checkpoints --out water-with-minutes.md
+node src/cli.mjs oauth list
+node src/cli.mjs oauth revoke <client_id>
 ```
 
 导出按编号升序包含该议题全部既有发言和回复关系。CLI、MCP 和 HTTP 默认保留纯发言格式；CLI 的 `--include-checkpoints` 或接口的 `include_checkpoints=true` 可在覆盖边界后穿插历史纪要，同一位置的修订按检查点编号依次保留。分页时纪要跟随其覆盖消息，不重复插入；`single` 始终只导出原文，不接受该开关。省略 `--out` 时写到标准输出，指定文件时拒绝覆盖。Markdown 供阅读和移交，不能替代数据库备份，也不会生成总结。
@@ -80,6 +82,8 @@ node src/cli.mjs export garden water --include-checkpoints --out water-with-minu
 网页「导出 Markdown」默认下载含历史纪要的完整议题，文件名为 `{project_id}-{topic_id}.md`。纪要后没有新发言时，页面说明历史已归档，并可按按钮展开原文；Agent 默认续会仍只取最新纪要与后续发言。
 
 项目可先不绑定 GitHub。归档项目或关闭议题后仍可读，重新激活或打开后才能继续发言。删除仅限本机 CLI，需提供完全匹配的 `--confirm`，不影响 GitHub。REST 禁止业务删除，`DELETE /mcp` 只处理传输层请求。
+
+OAuth 访问令牌有效 1 小时；刷新令牌从最后一次成功刷新起连续 180 天未使用才失效，每次刷新换发新令牌并废止旧令牌。客户端注册没有固定 30 天期限；超过 30 天且没有有效授权的废弃注册可在后续注册时清理，不启动定时任务。OAuth 注册、授权与令牌摘要复用现有 SQLite；临时授权请求、一次性授权码、网页登录和密码失败计数仍在内存。`oauth list` 仅列客户端与授权状态；`oauth revoke <client_id>` 立即撤销该客户端的访问、刷新和此前待兑换的授权码，不影响其他客户端、静态密码或讨论数据。重新授权仍可使用同一客户端。
 
 房间背景 `description` 和议题背景 `context` 新写入各限 4 KiB（UTF-8 字节），长资料可放在发言中。历史超长背景保留原文，更新其他字段不受影响。`catch_up` 将背景与纪要计入默认 32 KiB 软预算；背景和首条长发言仍可能超预算。批量取原文前可参考 `compact` 返回的 `full_bytes` 控制数量，确需全文时单独读或导出。
 
@@ -99,7 +103,9 @@ node src/cli.mjs project list --db /private/recovered/agora.sqlite
 
 可在线备份。`VACUUM INTO` 生成独立快照，校验后才替换备份目标，禁止指向活动源库。默认目标为 `AGORA_HOME/backup/agora.sqlite`，留存多个版本请使用不同文件名。恢复只写入尚不存在的新目录。密码、服务配置、代理和证书需另行保管。
 
-本次未改业务表结构。已用本分支 `9abfb5f` 创建的 SQLite 测试库备份恢复，核对项目、议题、消息、检查点全部字段及续读位置。仅验证这一结构，不能推断其他分支或任意早期数据库均可直接打开。升级前先备份，只在恢复副本试跑，保留原库。正式切换需暂停写入、重新备份、核对最新数据后再切换，回退前先处理新增记录。
+快照包含敏感授权状态，即使令牌和客户端密钥只保存摘要，也应与数据库一起私密保管。Linux 新建数据目录使用 0700，数据库使用 0600；Windows 继承目录 ACL，管理员应将数据放在仅可信用户可访问的位置。会议 Markdown、业务 API 和管理员列表不导出授权凭证。
+
+**普通重启保留授权；通过 `restore` 恢复旧快照会清除恢复副本中的 OAuth 授权，客户端须重新授权。** 这样避免已撤销的凭证随旧备份复活；讨论、历史检查点和续读密钥保留。不要直接用旧数据库文件覆盖生产库来绕过这一步。新增 OAuth 表按需初始化，原有业务数据保留；升级前先备份，只在恢复副本试跑，保留原库。正式切换需暂停写入、重新备份、核对最新数据后再切换，回退前先处理新增记录。
 
 ## 验证范围
 

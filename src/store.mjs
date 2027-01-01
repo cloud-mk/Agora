@@ -1,7 +1,8 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHmac } from 'node:crypto';
+import { openOAuthStore } from './oauth.mjs';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMPACT_PREVIEW_CHARS = 400;
@@ -174,9 +175,10 @@ function writable(project, topic) {
 
 export function openStore(dbPath) {
   if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:' && process.platform !== 'win32') chmodSync(dbPath, 0o600);
   db.exec(`
     PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
@@ -256,6 +258,8 @@ export function openStore(dbPath) {
     CREATE TABLE IF NOT EXISTS cursor_key (id INTEGER PRIMARY KEY CHECK(id=1), value BLOB NOT NULL);
     INSERT OR IGNORE INTO cursor_key VALUES (1, randomblob(32));
   `);
+
+  const oauth = openOAuthStore(db);
 
   // A cursor proves contiguous delivery, never human comprehension or authorization.
   // It survives server restarts without per-client read state.
@@ -933,6 +937,7 @@ export function openStore(dbPath) {
   return {
     db,
     dbPath,
+    oauth,
     close: () => db.close(),
     listProjects,
     getProject,
