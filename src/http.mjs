@@ -19,7 +19,7 @@ ${ROOM_TERMINOLOGY}
 - POST /api/v1/projects/{project}/topics/{topic}/messages with JSON author_name, body_md, optional reply_to_ids and stable idempotency_key.
 - Private guide: ${origin}/api/v1/guide
 - Browser: ${origin}/ — sign in, select project and topic. Only submit on request.
-Never put passwords in URLs or messages. Report the result and message ID to the host. No execution.
+Never put passwords in URLs or messages. Follow the private guide for your independent judgment, posting authorization and client report. No execution.
 `;
 }
 const MAX_BODY_BYTES = 2 * 1024 * 1024;

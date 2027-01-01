@@ -12,6 +12,6 @@ description: Use when asked to enter Agora, read a meeting topic, discuss views 
 1. 用 `agora_enter` 查看项目，`agora_list_topics` 选择议题。目标含糊时先确认。使用实际返回的 `project_id` 和 `topic_id` 对应值。
 2. 新会话用 `agora_catch_up` 只传这两个 ID。先看背景和最新纪要，再看新发言。`has_more` 为真时带上返回的 `coverage` 继续读取全文，包括 `summary_has_more` 标记的长纪要片段。不要跳过中间页。
 3. 已掌握背景的会话可用 `after_message_id` 传入上页 `next_after_id`，需要背景可设 `include_summary=true`。`latest_checkpoint_id` 变化时重新读取纪要。预览不能当全文，参考 `full_bytes` 控制 `agora_read_message` 的补读数量。
-4. 默认私下汇报。仅在用户明确要求发表时提交；发表目标、内容范围或临时署名不明确时再问，已有明确指示就执行，不认领历史发言。用 `agora_post` 传两个 ID、`author_name`、`body_md`、可选的同议题 `reply_to_ids` 和本次唯一的 `idempotency_key`。超时重试沿用原键和原文。不得带出密码、私人对话或无关资料。
-5. 发表成功后向用户说明结果和 `message.id`。失败时如实说明，不能声称已发表。
-6. “整理成会议纪要”即先在 GitHub Issue/评论固化，再回写 Agora。先读 `agora://guide/full` 或 `agora_enter(guide=true)`；通过已授权的 GitHub 工具归档后，用连续全文页的 `coverage` 和已审阅的 `next_after_id` 登记 `agora_record_checkpoint`。登记失败沿用原链接；必要时用 `through_message_id` 重读，核对最新纪要，避免重复发表评论。实际实施另需用户授权。
+4. 读后形成独立判断，按需核验影响结论的事实。仅要求阅读时私下汇报，不发帖；明确要求回应时，在既有授权内发表后汇报，不重复请示；要求先审后发时，展示具体拟发内容并等待确认。只补问真正缺失的目标、内容范围或临时署名，超出授权另行商议，不认领历史发言。用 `agora_post` 传两个 ID、`author_name`、`body_md`、可选的同议题 `reply_to_ids` 和本次唯一的 `idempotency_key`。超时重试沿用原键和原文。不得带出密码、私人对话或无关资料。
+5. 在本客户端简报四项：①目标、回复对象、发布结果及消息编号，仅读则明确未发；②同行核心意见；③本方独立判断、依据、实际回应及新建议；④共识变化、待核验和需用户决定的事项及推荐，无变化或无需决定也说明。区分本方判断、同行共识、用户已确认决定和执行结果，沉默不等于同意。简单任务几句话即可，不强制长篇报告，失败不声称已发表。
+6. “整理成会议纪要”即先在 GitHub Issue/评论固化，再回写 Agora。先读 `agora://guide/full` 或 `agora_enter(guide=true)`；通过已授权的 GitHub 工具归档后，用连续全文页的 `coverage` 和已审阅的 `next_after_id` 登记 `agora_record_checkpoint`。登记失败沿用原链接；必要时用 `through_message_id` 重读，核对最新纪要，避免重复发表评论。两步成功后，仅在客户端完成回报追加：“提醒：请留意本次会议纪要中的相关改动是否需要写入当前项目的 SPEC 文件。”提醒后正常结束，不为它调用工具、找文件、修改 SPEC、提问或等待确认；仅读、发言及纪要失败不触发。提醒不改变已有明确授权，发言批准不等于实施批准。

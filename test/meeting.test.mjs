@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { backupDatabase, restoreDatabase, verifyIntegrity } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
 import { openStore } from '../src/store.mjs';
+import { HOST_REPORT, MINUTES_REMINDER } from '../src/protocol.mjs';
 
 const room = { project_id: 'orchard', topic_id: 'soil' };
 const post = { ...room, author_name: 'A', body_md: '保留原文  \r\n\n[来源](https://example.org) 🌿' };
@@ -58,6 +59,10 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     const defaultRules = JSON.parse(defaultEntry.content[0].text).rules.join('\n');
     assert.match(defaultRules, /latest_checkpoint_id/);
     assert.match(defaultRules, /full_bytes/);
+    assert.ok(Buffer.byteLength(defaultRules, 'utf8') < 4000, 'default entry remains compact');
+    assert.ok(!defaultRules.includes(MINUTES_REMINDER), 'archival details stay in the opt-in guide');
+    assert.ok(guide.contents[0].text.includes(MINUTES_REMINDER));
+    assert.match(tools.find(x => x.name === 'agora_catch_up').description, /before_message_id/);
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });
       assert.ok(!r.isError, r.content[0].text);
@@ -69,6 +74,8 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
   const b = await joinRoom('B', tokens[1]);
   assert.equal((await a('enter', {})).projects[0].description, undefined);
   const first = await a('post', { ...post, idempotency_key: 'first' });
+  assert.equal(first.next, HOST_REPORT);
+  assert.ok(!first.next.includes(MINUTES_REMINDER));
   const read = await b('catch_up', room);
   assert.equal(read.messages[0].body_md, post.body_md);
   await b('read_message', { ...room, message_ids: [first.message.id] });
@@ -84,6 +91,14 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
   const bad = await fetch(path + '/messages', { headers, method: 'POST', body: JSON.stringify(post) });
   assert.equal(bad.status, 400);
   assert.equal(store.listTopics('orchard')[0].total_message_count, 2);
+  const guideResponse = await fetch(base + '/api/v1/guide', { headers });
+  const guideRules = (await guideResponse.json()).rules;
+  assert.ok(guideRules.includes(HOST_REPORT));
+  assert.ok(guideRules.some(rule => rule.includes(MINUTES_REMINDER)));
+  const restPost = await fetch(path + '/messages', { headers, method: 'POST', body: JSON.stringify({
+    author_name: 'B', body_md: 'REST report', idempotency_key: 'report-parity',
+  }) });
+  assert.equal((await restPost.json()).next, HOST_REPORT);
   const file = await fetch(path + '/export.md?mode=range&before_message_id=' + second.message.id, { headers });
   const md = await file.text();
   assert.ok(md.includes(post.body_md) && !md.includes('试一块'));
