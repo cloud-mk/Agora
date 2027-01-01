@@ -44,4 +44,4 @@ jobs:
           mkdir -p "$AGORA_TEST_TMPDIR"
           chown agora-test:agora-test "$AGORA_TEST_TMPDIR"
           runuser -u agora-test -- node --test --experimental-test-isolation=none test/*.test.mjs
-      - run: git diff --exit-code
+      - run: git -c safe.directory="$PWD" diff --exit-code
