@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { userInfo } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,6 +48,7 @@ test('Linux Node 22 cold backups under a service user cover WAL, missing SHM and
             assert.deepEqual(readFileSync(destination), previous);
           } else {
             backupDatabase(source, destination);
+            assert.equal(statSync(destination).mode & 0o777, 0o600, 'snapshot is private independently of the caller umask');
             const check = new DatabaseSync(destination, { readOnly: true });
             try { assert.equal(check.prepare('SELECT body_md FROM messages').get().body_md, 'uncheckpointed WAL data'); }
             finally { check.close(); }

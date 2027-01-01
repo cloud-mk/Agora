@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -34,12 +34,15 @@ export function backupDatabase(dbPath, outPath) {
   }
   verifyIntegrity(srcPath);
   const destDir = dirname(destPath);
-  mkdirSync(destDir, { recursive: true });
+  mkdirSync(destDir, { recursive: true, mode: 0o700 });
 
   const stagePath = join(destDir, `.agora-backup-${process.pid}-${randomBytes(6).toString('hex')}.sqlite`);
   let srcDb;
   let stageDb;
   try {
+    // VACUUM INTO accepts an existing empty file. Create it privately before
+    // any data is written, even when this helper is called outside the CLI.
+    writeFileSync(stagePath, '', { flag: 'wx', mode: 0o600 });
     srcDb = new DatabaseSync(srcPath, { readOnly: true });
     srcDb.exec('PRAGMA busy_timeout = 5000;');
     srcDb.prepare('VACUUM INTO ?').run(stagePath);
