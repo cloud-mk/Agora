@@ -822,6 +822,7 @@ export function openStore(dbPath) {
     after_message_id,
     before_message_id,
     limit,
+    include_checkpoints = false,
   }) {
     const project = getProject(project_id);
     const topic = getTopic(project_id, topic_id);
@@ -831,6 +832,9 @@ export function openStore(dbPath) {
 
     if (mode !== 'single' && message_id !== undefined) {
       throw new AgoraError('INVALID_INPUT', 'Use single mode for a message ID.');
+    }
+    if (typeof include_checkpoints !== 'boolean' || (include_checkpoints && mode === 'single')) {
+      throw new AgoraError('INVALID_INPUT', 'include_checkpoints must be boolean and is only available for full/range exports.');
     }
     if (mode !== 'range' && (after_message_id !== undefined || before_message_id !== undefined)) {
       throw new AgoraError('INVALID_INPUT', 'Use range mode for boundaries.');
@@ -892,6 +896,17 @@ export function openStore(dbPath) {
     const parts = [`# ${project.name} / ${topic.title} (${project_id}/${topic_id})`];
     if (topic.github_issue_url) parts.push(`GitHub: ${topic.github_issue_url}`);
     parts.push('');
+    const minutes = new Map();
+    if (include_checkpoints && rows.length) {
+      const checkpoints = db.prepare(`SELECT * FROM checkpoints WHERE project_id=? AND topic_id=?
+        AND covered_through_message_id >= ? AND covered_through_message_id <= ?
+        ORDER BY covered_through_message_id, id`).all(project_id, topic_id, rows[0].id, rows.at(-1).id);
+      for (const checkpoint of checkpoints) {
+        const list = minutes.get(checkpoint.covered_through_message_id) || [];
+        list.push(checkpoint);
+        minutes.set(checkpoint.covered_through_message_id, list);
+      }
+    }
     for (const row of rows) {
       const replies = parseReplyToIds(row.reply_to_ids);
       const replyText = replies.length > 0 ? ` | reply_to: ${replies.map((id) => `#${id}`).join(', ')}` : '';
@@ -900,6 +915,10 @@ export function openStore(dbPath) {
       parts.push('');
       parts.push(row.body_md);
       parts.push('');
+      for (const checkpoint of minutes.get(row.id) || []) {
+        parts.push(`## 会议纪要 #${checkpoint.id} | 覆盖至 #${row.id} | ${new Date(checkpoint.created_at).toISOString()}`);
+        parts.push('', `记录人：${checkpoint.recorded_by}`, `GitHub: ${checkpoint.github_url}`, '', checkpoint.summary_md, '');
+      }
     }
     return {
       project_id,

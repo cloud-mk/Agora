@@ -59,8 +59,9 @@ const actions = {
   record_checkpoint: tool('After GitHub archival only. Use full-page coverage and next_after_id. Retry with existing URL.', {
     ...room, covered_through_message_id: id, coverage: text, github_url: text, summary_md: text, recorded_by: text,
   }, (s, a) => ({ checkpoint: s.recordCheckpoint(a) }), true),
-  export_markdown: tool('Markdown. Single by ID, range, or whole topic. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
+  export_markdown: tool('Markdown originals by default. include_checkpoints=true adds historical minutes after their covered messages in full/range exports. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
     ...room, mode: z.enum(['single', 'range', 'full']).optional(), message_id: id.optional(), ...bounds, limit: id.max(1000).optional(),
+    include_checkpoints: z.boolean().optional(),
   }, (s, a) => s.exportMarkdown(a)),
 };
 

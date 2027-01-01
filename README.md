@@ -72,9 +72,12 @@ node src/cli.mjs project list
 node src/cli.mjs topic list garden
 node src/cli.mjs export garden water
 node src/cli.mjs export garden water --out water.md
+node src/cli.mjs export garden water --include-checkpoints --out water-with-minutes.md
 ```
 
-导出按编号升序包含该议题全部既有发言和回复关系。省略 `--out` 时写到标准输出，指定文件时拒绝覆盖。Markdown 供阅读和移交，不能替代数据库备份，也不会生成总结。
+导出按编号升序包含该议题全部既有发言和回复关系。CLI、MCP 和 HTTP 默认保留纯发言格式；CLI 的 `--include-checkpoints` 或接口的 `include_checkpoints=true` 可在覆盖边界后穿插历史纪要，同一位置的修订按检查点编号依次保留。分页时纪要跟随其覆盖消息，不重复插入；`single` 始终只导出原文，不接受该开关。省略 `--out` 时写到标准输出，指定文件时拒绝覆盖。Markdown 供阅读和移交，不能替代数据库备份，也不会生成总结。
+
+网页「导出 Markdown」默认下载含历史纪要的完整议题，文件名为 `{project_id}-{topic_id}.md`。纪要后没有新发言时，页面说明历史已归档，并可按按钮展开原文；Agent 默认续会仍只取最新纪要与后续发言。
 
 项目可先不绑定 GitHub。归档项目或关闭议题后仍可读，重新激活或打开后才能继续发言。删除仅限本机 CLI，需提供完全匹配的 `--confirm`，不影响 GitHub。REST 禁止业务删除，`DELETE /mcp` 只处理传输层请求。
 

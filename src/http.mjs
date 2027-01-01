@@ -77,6 +77,12 @@ function parseIntParam(raw, label) {
   return n;
 }
 
+function parseBooleanParam(raw, label) {
+  if (raw === null) return undefined;
+  if (!['true', 'false'].includes(raw)) throw new AgoraError('INVALID_INPUT', label + ' must be true or false.');
+  return raw === 'true';
+}
+
 export function createAgoraServer(store, options = {}) {
   const configured = options.publicUrl && siteOrigin(options.publicUrl);
   if (!options.tokens?.some(t => t.trim())) throw new Error('Set a room password first.');
@@ -148,7 +154,7 @@ export function createAgoraServer(store, options = {}) {
           res.setHeader('X-Agora-Has-More', 'true');
           res.setHeader('X-Agora-Next-After-Id', String(data.next_after_id));
         }
-        res.setHeader('Content-Disposition', 'attachment; filename="agora.md"');
+        res.setHeader('Content-Disposition', `attachment; filename="${data.project_id}-${data.topic_id}.md"`);
         return sendText(res, 200, data.markdown, 'text/markdown; charset=utf-8');
       }
       return sendJson(res, method === 'POST' && !data.deduplicated && !data.checkpoint?.deduplicated ? 201 : 200, data);
@@ -193,7 +199,8 @@ async function route(store, req, { pathname, searchParams: q }) {
       after_message_id: number('after_message_id') ?? number('after_id'),
       before_message_id: number('before_message_id') ?? number('before_id'),
     };
-    if (leaf === 'export.md') return run('export_markdown', { ...common, message_id: number('message_id') });
+    if (leaf === 'export.md') return run('export_markdown', { ...common, message_id: number('message_id'),
+      include_checkpoints: parseBooleanParam(q.get('include_checkpoints'), 'include_checkpoints') });
     if (leaf === 'messages' && q.has('ids')) {
       return run('read_message', { ...scope, message_ids: q.get('ids').split(',').map(Number) });
     }

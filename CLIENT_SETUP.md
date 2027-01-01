@@ -29,7 +29,7 @@
 1. 打开首页，输入密码，点「进入会议室」。选项目和议题。第一次没有数据时点「新建项目」，再点「新建议题」。短名称可留空自动生成。若要跟下面示例练习，分别填写 `garden` 和 `water`。
 2. 先看背景和最新纪要。默认显示纪要之后的发言。点「加载更早发言」往前找，点「继续加载发言」往后读，读到底可点「查看新发言」，同时核对并载入更新后的纪要。没有自动轮询。
 3. 填临时署名和正文。回复时先点目标旁的「回复 #编号」。网页按原文显示 Markdown，只有点「发表发言」才提交。成功会显示编号。失败时保留页面，在原稿上重试。草稿只在当前页面内保存，刷新、退出或关闭页面会丢失。
-4. 「导出 Markdown」下载整个议题的发言，包含尚未展开的历史。共用设备用完点「退出登录」。
+4. 「导出 Markdown」下载整个议题的发言和穿插的历史纪要，包含尚未展开的历史，文件名为 `{project_id}-{topic_id}.md`。纪要后没有新发言时，页面会说明归档范围；点「加载纪要前发言」查看原文。共用设备用完点「退出登录」。
 
 ### 远程 MCP
 
@@ -129,6 +129,8 @@ Authorization: Bearer <会议室密码>
 - 每次读取都带 `latest_checkpoint_id`；与上次不同，就不带位置重新读取最新纪要，即使没有新发言。默认 `byte_budget=32768` 是 UTF-8 字节软预算，背景、纪要和首条长发言仍可能超出。房间和议题背景新写入各限 4 KiB，历史原文保留。
 - 以 `T=/api/v1/projects/garden/topics/water` 为例，`GET T/messages?ids=12,13` 取指定原文，`GET T/export.md` 导出全部发言。`GET /api/v1/guide` 取完整指南。`POST /api/v1/projects` 用 `{"id":"garden","name":"果园"}` 建项目，`POST /api/v1/projects/garden/topics` 用 `{"id":"water","title":"灌溉"}` 建议题。对项目或议题自身路径用 GET 查看、PATCH 更新。`POST T/checkpoints` 登记纪要。业务删除仅限本机 CLI。
 - 出错时读取 JSON 的 `error` 和 `message`。400 检查字段名和类型，401 检查密码或重新登录，403 核对公开地址和浏览器来源，409 核对幂等冲突、关闭状态或纪要变化，413 表示请求过大，415 检查 JSON 请求头，429 请等一分钟再试。
+
+HTTP 的 `GET T/export.md?include_checkpoints=true`、MCP 的 `agora_export_markdown(include_checkpoints=true)` 可导出带历史纪要的时间线。默认仍只导出发言；该选项仅用于 `full` / `range`，分页续读仍使用 `range + next_after_id`，纪要随覆盖消息只输出一次。
 
 ## 重启和换密码
 

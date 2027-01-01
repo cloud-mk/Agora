@@ -67,7 +67,7 @@ Usage:
   node src/cli.mjs topic create <project_id> <topic_id> --title <title> [--context <md>] [--issue <url>]
   node src/cli.mjs topic update <project_id> <topic_id> [--title <title>] [--context <md>] [--issue <url>] [--status open|closed]
   node src/cli.mjs topic delete <project_id> <topic_id> --confirm <project_id>/<topic_id>
-  node src/cli.mjs export <project> <topic> [--out <new-file>]
+  node src/cli.mjs export <project> <topic> [--include-checkpoints] [--out <new-file>]
   node src/cli.mjs backup [--out <path>]
   node src/cli.mjs restore <backup_file> <new_data_dir>
 
@@ -131,11 +131,14 @@ function main() {
 
   if (cmd === 'export') {
     const { positional, flags } = parseFlags(sub ? [sub, ...rest] : rest);
-    if (positional.length !== 2 || flags.out === true) throw new Error('Usage: export <project> <topic> [--out <new-file>]');
+    if (positional.length !== 2 || flags.out === true ||
+        (flags['include-checkpoints'] !== undefined && flags['include-checkpoints'] !== true)) {
+      throw new Error('Usage: export <project> <topic> [--include-checkpoints] [--out <new-file>]');
+    }
     const store = openStore(getDbPath(flags));
     try {
       const [project_id, topic_id] = positional;
-      const { markdown } = store.exportMarkdown({ project_id, topic_id });
+      const { markdown } = store.exportMarkdown({ project_id, topic_id, include_checkpoints: flags['include-checkpoints'] === true });
       if (flags.out) writeFileSync(flags.out, markdown, { flag: 'wx', mode: 0o600 });
       else process.stdout.write(markdown);
     } finally {

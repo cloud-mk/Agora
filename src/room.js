@@ -99,6 +99,7 @@ function append(page) {
   if (page.messages.length) {
     first ??= page.messages[0].id;
     $('messages').append(...page.messages.map(message));
+    $('history').hidden = true;
   }
   last = page.next_after_id;
   $('more').hidden = !page.has_more;
@@ -126,8 +127,10 @@ async function earlier() {
   const page = await request(path + '/messages?before_message_id=' + anchor);
   const rows = [...page.messages, ...tail];
   $('messages').prepend(...rows.map(message));
+  if (rows.length) $('history').hidden = true;
   first = rows[0]?.id ?? first;
   $('older').hidden = !page.has_older;
+  if (first) say('older', '加载更早发言（< #' + first + '）');
 }
 
 async function openTopic(id) {
@@ -149,7 +152,7 @@ async function openTopic(id) {
   $('empty').hidden = true;
   $('discussion').hidden = false;
   $('compose').hidden = info.status !== 'open' || project.status !== 'active';
-  $('export').href = path + '/export.md';
+  $('export').href = path + '/export.md?include_checkpoints=true';
   say('title', info.title);
   say('context', info.context);
   $('minutes').hidden = !checkpoint;
@@ -158,6 +161,9 @@ async function openTopic(id) {
   if (!$('source').hidden) $('source').href = checkpoint.github_url;
   $('messages').replaceChildren();
   $('older').hidden = !covered;
+  say('older', covered ? '加载纪要前发言（≤ #' + covered + '）' : '加载更早发言');
+  $('history').hidden = !(covered && !page.messages.length && !page.has_more);
+  say('history', covered ? '截至 #' + covered + ' 的发言已归档至纪要，点击「加载纪要前发言」可展开原文。' : '');
   $('body').value = draft().body;
   reply(draft().reply);
   for (const item of $('topics').children) item.setAttribute('aria-current', String(item.dataset.id === id));
