@@ -4,7 +4,7 @@ import { bridge } from '../src/agora-bridge.mjs';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { testDirectory } from './helpers/temp.mjs';
-import { afterEach, beforeEach, test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
@@ -35,20 +35,25 @@ async function mcpCall(method, params, id = 1, token = TOKEN_A) {
   return { status: res.status, json, data };
 }
 
-beforeEach(async () => {
-  workDir = testDirectory('agora-test-');
-  dbPath = join(workDir, 'data', 'agora.sqlite');
-  store = openStore(dbPath);
-  server = createAgoraServer(store, { tokens: [TOKEN_A, TOKEN_B] });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address();
+beforeEach(async t => {
+  const fixtureDir = testDirectory('agora-test-');
+  const fixtureDb = join(fixtureDir, 'data', 'agora.sqlite');
+  const fixtureStore = openStore(fixtureDb);
+  const fixtureServer = createAgoraServer(fixtureStore, { tokens: [TOKEN_A, TOKEN_B] });
+  // Capture each fixture in its own test context. Nested tests can replace the
+  // convenience globals, but must never replace their parent's cleanup target.
+  t.after(async () => {
+    await new Promise(resolve => fixtureServer.close(resolve));
+    fixtureStore.close();
+    if (existsSync(fixtureDir)) rmSync(fixtureDir, { recursive: true, force: true });
+  });
+  workDir = fixtureDir;
+  dbPath = fixtureDb;
+  store = fixtureStore;
+  server = fixtureServer;
+  await new Promise(resolve => fixtureServer.listen(0, '127.0.0.1', resolve));
+  const addr = fixtureServer.address();
   baseUrl = `http://127.0.0.1:${addr.port}`;
-});
-
-afterEach(async () => {
-  if (server) await new Promise((resolve) => server.close(resolve));
-  if (store) store.close();
-  if (workDir && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
 });
 
 test('auth, healthz, token rotation, and HTTP DELETE block', async () => {

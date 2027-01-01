@@ -1,4 +1,4 @@
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
@@ -14,13 +14,6 @@ import { credentialHash } from '../src/oauth.mjs';
 import { testDirectory } from './helpers/temp.mjs';
 
 const password = 'OAuthFixture902';
-if (process.env.AGORA_TEST_DEBUG_HANDLES) after(() => {
-  console.error('Test resources after cleanup:', process.getActiveResourcesInfo());
-  console.error('Test handles after cleanup:', process._getActiveHandles().map(handle => ({
-    type: handle.constructor.name, fd: handle.fd, pid: handle.pid, exitCode: handle.exitCode,
-    address: typeof handle.address === 'function' ? handle.address() : undefined,
-  })));
-});
 async function client(base, method = 'none') {
   const metadata = await discoverAuthorizationServerMetadata(base);
   const clientInformation = await registerClient(base, { metadata, clientMetadata: {
