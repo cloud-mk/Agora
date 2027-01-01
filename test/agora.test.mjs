@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { Readable, PassThrough } from 'node:stream';
 import { bridge } from '../src/agora-bridge.mjs';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { testDirectory } from './helpers/temp.mjs';
 import { afterEach, beforeEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
@@ -36,7 +36,7 @@ async function mcpCall(method, params, id = 1, token = TOKEN_A) {
 }
 
 beforeEach(async () => {
-  workDir = mkdtempSync(join(tmpdir(), 'agora-test-'));
+  workDir = testDirectory('agora-test-');
   dbPath = join(workDir, 'data', 'agora.sqlite');
   store = openStore(dbPath);
   server = createAgoraServer(store, { tokens: [TOKEN_A, TOKEN_B] });
@@ -437,4 +437,66 @@ test('exportMarkdown full exports all >200 messages without silent truncation', 
   assert.equal(limitedRes.status, 200);
   assert.equal(limitedRes.headers.get('x-agora-has-more'), 'true');
   assert.ok(Number(limitedRes.headers.get('x-agora-next-after-id')) > 0);
+});
+
+test('MCP and REST export every page without duplicate or missing messages', async () => {
+  store.createProject({ id: 'paging', name: 'Paging' });
+  for (const id of ['target', 'noise']) store.createTopic({ project_id: 'paging', id, title: id });
+  const room = { project_id: 'paging', topic_id: 'target' };
+  const expected = [];
+  for (let i = 0; i < 137; i++) {
+    expected.push(store.postMessage({ ...room, author_name: 'A', body_md: `原文 ${i} 🌿` }).message.id);
+    if (i % 3 === 0) store.postMessage({ ...room, topic_id: 'noise', author_name: 'B', body_md: 'other topic' });
+  }
+  for (const transport of ['mcp', 'rest']) {
+    const seen = [];
+    let cursor;
+    for (let page = 0; page < 10; page++) {
+      const args = { ...room, mode: cursor === undefined ? 'full' : 'range', limit: 29,
+        ...(cursor === undefined ? {} : { after_message_id: cursor }) };
+      let result;
+      if (transport === 'mcp') {
+        const response = await mcpCall('tools/call', { name: 'agora_export_markdown', arguments: args });
+        assert.equal(response.status, 200);
+        assert.equal(response.json.result.content.length, 1);
+        assert.equal(response.json.result.structuredContent, undefined);
+        assert.ok(response.data, response.json.result.content[0].text);
+        result = response.data;
+      } else {
+        const { project_id, topic_id, ...params } = args;
+        const response = await fetch(`${baseUrl}/api/v1/projects/${project_id}/topics/${topic_id}/export.md?${new URLSearchParams(params)}`,
+          { headers: { Authorization: `Bearer ${TOKEN_A}` } });
+        assert.equal(response.status, 200);
+        result = { markdown: await response.text(), has_more: response.headers.get('x-agora-has-more') === 'true',
+          next_after_id: Number(response.headers.get('x-agora-next-after-id')) };
+      }
+      const ids = [...result.markdown.matchAll(/^## #(\d+) \|/gm)].map(m => Number(m[1]));
+      seen.push(...ids);
+      assert.ok(ids.length > 0);
+      if (!result.has_more) break;
+      assert.equal(result.next_after_id, ids.at(-1));
+      assert.ok(cursor === undefined || result.next_after_id > cursor);
+      cursor = result.next_after_id;
+    }
+    assert.deepEqual(seen, expected, transport);
+  }
+  assert.throws(() => store.exportMarkdown({ ...room, mode: 'full', after_message_id: expected[0] }), /range mode/);
+});
+
+test('repository conflict errors identify all bound topics without changing bindings', async () => {
+  store.createProject({ id: 'bindings', name: 'Bindings', github_repo: 'example/orchard' });
+  for (const [id, n] of [['water', 12], ['soil', 13]]) {
+    store.createTopic({ project_id: 'bindings', id, title: id, github_issue_url: `https://github.com/example/orchard/issues/${n}` });
+  }
+  for (const github_repo of ['other/repo', null]) {
+    const response = await fetch(`${baseUrl}/api/v1/projects/bindings`, { method: 'PATCH',
+      headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ github_repo }) });
+    assert.equal(response.status, 409);
+    const error = await response.json();
+    assert.equal(error.error, 'CONFLICT');
+    assert.match(error.message, /bindings\/soil: https:\/\/github.com\/example\/orchard\/issues\/13/);
+    assert.match(error.message, /bindings\/water: https:\/\/github.com\/example\/orchard\/issues\/12/);
+    assert.equal(store.getProject('bindings').github_repo, 'example/orchard');
+  }
+  assert.equal(store.updateProject('bindings', { github_repo: 'EXAMPLE/ORCHARD' }).github_repo, 'EXAMPLE/ORCHARD');
 });

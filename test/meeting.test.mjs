@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
+import { testDirectory } from './helpers/temp.mjs';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -90,7 +90,7 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
 });
 
 test('only consecutive full deliveries can advance minutes, including after a restart and late arrivals', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agora-'));
+  const dir = testDirectory();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'room.sqlite');
   const s = openStore(file);

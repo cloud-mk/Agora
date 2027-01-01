@@ -353,9 +353,12 @@ export function openStore(dbPath) {
     if (github_repo !== undefined) {
       sets.push('github_repo = ?');
       const repo = validateGithubRepo(github_repo);
-      if (repo?.toLowerCase() !== getProject(projectId).github_repo?.toLowerCase() &&
-          db.prepare('SELECT 1 FROM topics WHERE project_id=? AND github_issue_url IS NOT NULL').get(projectId)) {
-        throw new AgoraError('CONFLICT', 'Project already has bound issues. Keep the repository or create a new project.', 409);
+      if (repo?.toLowerCase() !== getProject(projectId).github_repo?.toLowerCase()) {
+        const conflicts = db.prepare('SELECT id, github_issue_url FROM topics WHERE project_id=? AND github_issue_url IS NOT NULL ORDER BY id').all(projectId);
+        if (conflicts.length) {
+          const targets = conflicts.map(t => `${projectId}/${t.id}: ${t.github_issue_url}`).join('; ');
+          throw new AgoraError('CONFLICT', `Project already has bound issues (${targets}). Keep the repository or unbind these topics first.`, 409);
+        }
       }
       args.push(repo);
     }
