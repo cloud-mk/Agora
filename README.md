@@ -122,3 +122,5 @@ node src/cli.mjs project list --db /private/recovered/agora.sqlite
 `npm test` 使用临时数据和本机 HTTP 服务，覆盖双 SDK 客户端、授权、分页、原文、事务、重试、归档、导出和恢复等。可用 `node --test --experimental-test-isolation=none --test-name-pattern="two SDK clients" test/meeting.test.mjs` 单独运行。客户端能否接入还取决于实际账号、网络、授权流程与写入权限，本机测试不代表云端账号已经连接。
 
 测试默认在仓库内的 `.test-tmp/` 创建临时数据库，结束后清理；可用 `AGORA_TEST_TMPDIR` 指定专用测试目录，无需改系统临时目录配置。
+
+GitHub Actions 的 `Verify Agora` 在 Windows / Node 22 和 Linux / Node 22 上运行测试。Linux 使用独立的非 root `agora-test` 用户，覆盖有 WAL、有／无 SHM、可写／只读目录的冷备份场景；该权限专项在 Windows 上明确跳过。CI 只使用临时测试数据，不连接生产服务。
