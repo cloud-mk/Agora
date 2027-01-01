@@ -23,7 +23,9 @@ async function request(url, data) {
       $('dialog').close();
       signedIn(false);
     }
-    throw new Error(value.message || value.error || '连接失败，请重试。');
+    const error = new Error(value.message || value.error || '连接失败，请重试。');
+    error.code = value.error;
+    throw error;
   }
   return value;
 }
@@ -107,7 +109,14 @@ function append(page) {
 }
 
 async function loadNewMessages() {
-  const page = await request(path + '/messages?after_message_id=' + last);
+  let page;
+  try { page = await request(path + '/messages?after_message_id=' + last); }
+  catch (error) {
+    if (error.code !== 'READ_POSITION_RESET') throw error;
+    draft().reply = null;
+    await openTopic(topic.id);
+    return { reset: true };
+  }
   const minutesChanged = page.latest_checkpoint_id !== checkpointId;
   if (minutesChanged) await openTopic(topic.id);
   else append(page);
@@ -115,22 +124,30 @@ async function loadNewMessages() {
 }
 
 async function next() {
-  const { page, minutesChanged } = await loadNewMessages();
-  if (minutesChanged) say('result', '纪要已更新，已重新载入。');
+  const { page, minutesChanged, reset } = await loadNewMessages();
+  if (reset) say('result', '本议题已清空，已重新载入；未发送的正文保留，旧回复对象已取消。');
+  else if (minutesChanged) say('result', '纪要已更新，已重新载入。');
   else if (!page.messages.length) say('result', '已读到最新发言。');
 }
 
 async function earlier() {
-  // There may be no messages after the checkpoint. In that case include the checkpoint message itself.
-  const anchor = first ?? covered;
-  const tail = first ? [] : (await request(path + '/messages?ids=' + anchor)).messages;
-  const page = await request(path + '/messages?before_message_id=' + anchor);
-  const rows = [...page.messages, ...tail];
-  $('messages').prepend(...rows.map(message));
-  if (rows.length) $('history').hidden = true;
-  first = rows[0]?.id ?? first;
-  $('older').hidden = !page.has_older;
-  if (first) say('older', '加载更早发言（< #' + first + '）');
+  try {
+    // Include the checkpoint message itself when there are no newer messages.
+    const anchor = first ?? covered;
+    const tail = first ? [] : (await request(path + '/messages?ids=' + anchor)).messages;
+    const page = await request(path + '/messages?before_message_id=' + anchor);
+    const rows = [...page.messages, ...tail];
+    $('messages').prepend(...rows.map(message));
+    if (rows.length) $('history').hidden = true;
+    first = rows[0]?.id ?? first;
+    $('older').hidden = !page.has_older;
+    if (first) say('older', '加载更早发言（< #' + first + '）');
+  } catch (error) {
+    if (error.code !== 'READ_POSITION_RESET') throw error;
+    draft().reply = null;
+    await openTopic(topic.id);
+    say('result', '本议题已清空，已重新载入；未发送的正文保留，旧回复对象已取消。');
+  }
 }
 
 async function openTopic(id) {
@@ -246,8 +263,9 @@ bind('compose', async () => {
   reply(null);
   const receipt = (result.deduplicated ? '已确认原发言 #' : '已发表 #') + result.message.id;
   say('result', receipt);
-  const { page, minutesChanged } = await loadNewMessages();
-  if (minutesChanged) say('result', receipt + ' · 纪要已更新。');
+  const { page, minutesChanged, reset } = await loadNewMessages();
+  if (reset) say('result', receipt + ' · 议题清空后已重新载入。');
+  else if (minutesChanged) say('result', receipt + ' · 纪要已更新。');
   else if (page.has_more) $('result').append(' · 仍有发言未加载，请继续加载。');
 });
 

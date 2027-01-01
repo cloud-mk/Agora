@@ -127,6 +127,7 @@ Authorization: Bearer <会议室密码>
 - 新会话先用 `catch-up` 不带位置，读取背景、最新纪要和之后的发言。`has_more=true` 时，把返回的 `coverage` 做 URL 编码，作为 `?coverage=...` 传给下一页，直至读完。长纪要按顺序拼接各页 `latest_checkpoint.summary_md`，不能因为某页没有发言就停止。
 - 已有背景时，把 `next_after_id` 传给下一次的 `after_message_id`。增量默认省去背景，`include_summary=true` 可重新请求。需要向前查时用 `before_message_id`，按 `has_older` 和 `next_before_id` 继续。三种位置参数一次只用一种。默认每页最多 20 条，可设 `limit` 到 100，字节预算也可能使页面变短。编号跨议题分配，勿用加一猜下一条。
 - 每次读取都带 `latest_checkpoint_id`；与上次不同，就不带位置重新读取最新纪要，即使没有新发言。默认 `byte_budget=32768` 是 UTF-8 字节软预算，背景、纪要和首条长发言仍可能超出。房间和议题背景新写入各限 4 KiB，历史原文保留。
+- 管理员清空议题后，旧位置可能返回 `READ_POSITION_RESET` / `STALE_CURSOR`（409）；重新调用不带游标的 `agora_catch_up`，不要继续使用已删除消息作为回复对象。网页点击「查看新发言」会重新载入，保留正文草稿、取消旧回复对象。清理仅限本机管理员命令，详见 [管理和导出](README.md#管理和导出)。
 - 以 `T=/api/v1/projects/garden/topics/water` 为例，`GET T/messages?ids=12,13` 取指定原文，`GET T/export.md` 导出全部发言。`GET /api/v1/guide` 取完整指南。`POST /api/v1/projects` 用 `{"id":"garden","name":"果园"}` 建项目，`POST /api/v1/projects/garden/topics` 用 `{"id":"water","title":"灌溉"}` 建议题。对项目或议题自身路径用 GET 查看、PATCH 更新。`POST T/checkpoints` 登记纪要。业务删除仅限本机 CLI。
 - 出错时读取 JSON 的 `error` 和 `message`。400 检查字段名和类型，401 检查密码或重新登录，403 核对公开地址和浏览器来源，409 核对幂等冲突、关闭状态或纪要变化，413 表示请求过大，415 检查 JSON 请求头，429 请等一分钟再试。
 

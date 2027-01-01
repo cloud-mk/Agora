@@ -69,6 +69,9 @@ Usage:
   node src/cli.mjs topic create <project_id> <topic_id> --title <title> [--context <md>] [--issue <url>]
   node src/cli.mjs topic update <project_id> <topic_id> [--title <title>] [--context <md>] [--issue <url>] [--status open|closed]
   node src/cli.mjs topic delete <project_id> <topic_id> --confirm <project_id>/<topic_id>
+  node src/cli.mjs topic clear <project_id> <topic_id> [--dry-run | --confirm <project_id>/<topic_id>]
+  node src/cli.mjs project clear <project_id> [--dry-run | --confirm <project_id>]
+  node src/cli.mjs delete-all-projects [--dry-run | --confirm DELETE-ALL]
   node src/cli.mjs export <project> <topic> [--include-checkpoints] [--out <new-file>]
   node src/cli.mjs backup [--out <path>]
   node src/cli.mjs restore <backup_file> <new_data_dir>
@@ -180,6 +183,25 @@ function main() {
     }
     const result = restoreDatabase(positional[0], positional[1]);
     console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (((cmd === 'project' || cmd === 'topic') && sub === 'clear') || ['delete-all-projects', 'clear-all'].includes(cmd)) {
+    const all = ['delete-all-projects', 'clear-all'].includes(cmd);
+    const { positional, flags } = parseFlags(all ? (sub ? [sub, ...rest] : rest) : rest);
+    const count = all ? 0 : cmd === 'topic' ? 2 : 1;
+    if (positional.length !== count || Object.keys(flags).some(k => !['db', 'confirm', 'dry-run'].includes(k)) ||
+        (flags['dry-run'] !== undefined && flags['dry-run'] !== true) || flags.db === true) {
+      throw new Error('Use topic clear <project> <topic>, project clear <project>, or delete-all-projects, with --dry-run or an exact --confirm.');
+    }
+    const expected = all ? 'DELETE-ALL' : positional.join('/');
+    if (!flags['dry-run'] && flags.confirm !== expected) throw new Error(`Safety check failed. Pass --confirm ${expected}, or preview with --dry-run. No data deleted.`);
+    const store = openStore(getDbPath(flags));
+    try {
+      const dryRun = flags['dry-run'] === true;
+      console.log(JSON.stringify(all ? store.deleteAllProjects(dryRun) : cmd === 'topic'
+        ? store.clearTopic(...positional, dryRun) : store.clearProject(positional[0], dryRun), null, 2));
+    } finally { store.close(); }
     return;
   }
 

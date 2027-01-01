@@ -75,6 +75,12 @@ node src/cli.mjs export garden water --out water.md
 node src/cli.mjs export garden water --include-checkpoints --out water-with-minutes.md
 node src/cli.mjs oauth list
 node src/cli.mjs oauth revoke <client_id>
+node src/cli.mjs topic clear garden water --dry-run
+node src/cli.mjs topic clear garden water --confirm garden/water
+node src/cli.mjs project clear garden --dry-run
+node src/cli.mjs project clear garden --confirm garden
+node src/cli.mjs delete-all-projects --dry-run
+node src/cli.mjs delete-all-projects --confirm DELETE-ALL
 ```
 
 导出按编号升序包含该议题全部既有发言和回复关系。CLI、MCP 和 HTTP 默认保留纯发言格式；CLI 的 `--include-checkpoints` 或接口的 `include_checkpoints=true` 可在覆盖边界后穿插历史纪要，同一位置的修订按检查点编号依次保留。分页时纪要跟随其覆盖消息，不重复插入；`single` 始终只导出原文，不接受该开关。省略 `--out` 时写到标准输出，指定文件时拒绝覆盖。Markdown 供阅读和移交，不能替代数据库备份，也不会生成总结。
@@ -82,6 +88,10 @@ node src/cli.mjs oauth revoke <client_id>
 网页「导出 Markdown」默认下载含历史纪要的完整议题，文件名为 `{project_id}-{topic_id}.md`。纪要后没有新发言时，页面说明历史已归档，并可按按钮展开原文；Agent 默认续会仍只取最新纪要与后续发言。
 
 项目可先不绑定 GitHub。归档项目或关闭议题后仍可读，重新激活或打开后才能继续发言。删除仅限本机 CLI，需提供完全匹配的 `--confirm`，不影响 GitHub。REST 禁止业务删除，`DELETE /mcp` 只处理传输层请求。
+
+`topic clear` 清空指定议题的消息和本地检查点；`project clear` 清空房间内全部议题（含已关闭议题）的消息与检查点。这两项保留房间、议题的名称、背景、状态和 GitHub 绑定。`delete-all-projects` 删除全部房间（含已归档房间）及其下属数据，`clear-all` 是同义命令。三项都保留数据库结构、OAuth 授权、系统配置、消息编号自增序列和 GitHub 外部归档，只有服务器本地 CLI 可用，不增加网页、REST 或 MCP 清理入口。
+
+先用 `--dry-run` 核对目标数据库路径、受影响范围、删除数量和保留内容，再提供完全匹配的 `--confirm`。实际操作在单个事务内完成，失败整体回滚。命令不自动累积备份，管理员按需先用现有 `backup` 保存快照。清空后旧续读位置返回明确的重新进入提示；网页手动刷新会重新载入，保留未发送正文并取消失效的回复对象。其他议题的续读不受影响，消息编号不重复使用。
 
 OAuth 访问令牌有效 1 小时；刷新令牌从最后一次成功刷新起连续 180 天未使用才失效，每次刷新换发新令牌并废止旧令牌。客户端注册没有固定 30 天期限；超过 30 天且没有有效授权的废弃注册可在后续注册时清理，不启动定时任务。OAuth 注册、授权与令牌摘要复用现有 SQLite；临时授权请求、一次性授权码、网页登录和密码失败计数仍在内存。`oauth list` 仅列客户端与授权状态；`oauth revoke <client_id>` 立即撤销该客户端的访问、刷新和此前待兑换的授权码，不影响其他客户端、静态密码或讨论数据。重新授权仍可使用同一客户端。
 

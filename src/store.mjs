@@ -1,5 +1,5 @@
 import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHmac } from 'node:crypto';
 import { openOAuthStore } from './oauth.mjs';
@@ -241,6 +241,13 @@ export function openStore(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_checkpoints_topic
       ON checkpoints(project_id, topic_id, id DESC);
 
+    CREATE TABLE IF NOT EXISTS topic_resets (
+      project_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+      generation INTEGER NOT NULL, through_id INTEGER NOT NULL,
+      PRIMARY KEY(project_id, topic_id),
+      FOREIGN KEY(project_id, topic_id) REFERENCES topics(project_id, id) ON DELETE CASCADE
+    );
+
     -- Also protect existing databases where the original table had no composite message FK.
     CREATE TRIGGER IF NOT EXISTS checkpoint_target BEFORE INSERT ON checkpoints
     WHEN NOT EXISTS (SELECT 1 FROM messages WHERE project_id = NEW.project_id
@@ -265,8 +272,11 @@ export function openStore(dbPath) {
   // It survives server restarts without per-client read state.
   const key = db.prepare('SELECT value FROM cursor_key WHERE id=1').get().value;
   function cursor(pid, tid, checkpoint, position) {
+    const payload = [pid, tid, checkpoint?.id ?? 0, position];
+    const reset = db.prepare('SELECT generation FROM topic_resets WHERE project_id=? AND topic_id=?').get(pid, tid);
+    if (reset) payload.push(reset.generation);
     const tag = createHmac('sha256', key)
-      .update(JSON.stringify([pid, tid, checkpoint?.id ?? 0, position])).digest('base64url').slice(0, 22);
+      .update(JSON.stringify(payload)).digest('base64url').slice(0, 22);
     return position + '.' + tag;
   }
 
@@ -515,6 +525,44 @@ export function openStore(dbPath) {
     return { deleted: result.changes > 0, project_id: projectId, topic_id: topicId };
   }
 
+  function clearData(projectId, topicId, dryRun = false) {
+    if (projectId !== undefined) getProject(projectId);
+    if (topicId !== undefined) getTopic(projectId, topicId);
+    const where = topicId !== undefined ? ' WHERE project_id=? AND topic_id=?'
+      : projectId !== undefined ? ' WHERE project_id=?' : '';
+    const args = topicId !== undefined ? [projectId, topicId] : projectId !== undefined ? [projectId] : [];
+    const topics = projectId === undefined ? db.prepare('SELECT project_id,id FROM topics').all()
+      : topicId === undefined ? db.prepare('SELECT project_id,id FROM topics WHERE project_id=?').all(projectId)
+      : [{ project_id: projectId, id: topicId }];
+    const projects = projectId === undefined ? db.prepare('SELECT count(*) AS n FROM projects').get().n : 1;
+    const result = {
+      operation: topicId !== undefined ? 'topic clear' : projectId !== undefined ? 'project clear' : 'delete-all-projects',
+      database_path: dbPath === ':memory:' ? dbPath : resolve(dbPath), dry_run: dryRun,
+      ...(projectId === undefined ? {} : { project_id: projectId }), ...(topicId === undefined ? {} : { topic_id: topicId }),
+      affected: { projects, topics: topics.length },
+      deleted: { projects: projectId === undefined ? projects : 0, topics: projectId === undefined ? topics.length : 0,
+        messages: db.prepare('SELECT count(*) AS n FROM messages' + where).get(...args).n,
+        checkpoints: db.prepare('SELECT count(*) AS n FROM checkpoints' + where).get(...args).n },
+      retained: ['database schema', 'OAuth authorization', 'system configuration', 'GitHub archives', 'message ID sequence',
+        ...(projectId === undefined ? [] : ['project/topic metadata and GitHub bindings', 'other projects/topics'])],
+    };
+    if (!dryRun) {
+      if (projectId === undefined) db.exec('DELETE FROM projects');
+      else {
+        for (const topic of topics) {
+          const max = db.prepare('SELECT coalesce(max(id),0) AS n FROM messages WHERE project_id=? AND topic_id=?')
+            .get(topic.project_id, topic.id).n;
+          db.prepare(`INSERT INTO topic_resets(project_id,topic_id,generation,through_id) VALUES(?,?,1,?)
+            ON CONFLICT(project_id,topic_id) DO UPDATE SET generation=generation+1, through_id=max(through_id,excluded.through_id)`)
+            .run(topic.project_id, topic.id, max);
+        }
+        db.prepare('DELETE FROM checkpoints' + where).run(...args);
+        db.prepare('DELETE FROM messages' + where).run(...args);
+      }
+    }
+    return result;
+  }
+
   function getLatestCheckpoint(projectId, topicId) {
     const row = db
       .prepare(
@@ -650,6 +698,10 @@ export function openStore(dbPath) {
   function requireMessage(pid, tid, id) {
     if (!Number.isSafeInteger(id) || id <= 0 ||
         !db.prepare('SELECT 1 FROM messages WHERE project_id=? AND topic_id=? AND id=?').get(pid, tid, id)) {
+      const reset = db.prepare('SELECT through_id FROM topic_resets WHERE project_id=? AND topic_id=?').get(pid, tid);
+      if (Number.isSafeInteger(id) && id > 0 && reset && id <= reset.through_id) {
+        throw new AgoraError('READ_POSITION_RESET', 'This topic was cleared. Restart agora_catch_up without cursors or reopen the topic.', 409);
+      }
       throw new AgoraError('INVALID_POSITION', 'Position must belong to this project and topic.');
     }
   }
@@ -675,7 +727,7 @@ export function openStore(dbPath) {
       offset = partial ? Number(label.slice(1)) : 0;
       after = partial ? start : Number(label);
       if (after < start || coverage !== cursor(pid, tid, latest, partial ? label : after)) {
-        throw new AgoraError('STALE_CURSOR', 'Checkpoint changed or invalid cursor. Restart catch-up.', 409);
+        throw new AgoraError('STALE_CURSOR', 'Checkpoint changed, topic cleared or invalid cursor. Restart catch-up without cursors.', 409);
       }
     }
     const position = before ?? after ?? start;
@@ -949,6 +1001,9 @@ export function openStore(dbPath) {
     createTopic: atomic(createTopic),
     updateTopic: atomic(updateTopic),
     deleteTopic: atomic(deleteTopic),
+    clearTopic: atomic((pid, tid, dryRun = false) => clearData(pid, tid, dryRun)),
+    clearProject: atomic((pid, dryRun = false) => clearData(pid, undefined, dryRun)),
+    deleteAllProjects: atomic((dryRun = false) => clearData(undefined, undefined, dryRun)),
     getLatestCheckpoint,
     postMessage: atomic(postMessage),
     getMessagesByIds: atomic(getMessagesByIds, false),
