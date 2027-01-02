@@ -291,7 +291,15 @@ bind('compose', async () => {
     item.key = crypto.randomUUID();
     item.signature = signature;
   }
-  const result = await request(path + '/messages', { ...content, idempotency_key: item.key });
+  let result;
+  try { result = await request(path + '/messages', { ...content, idempotency_key: item.key }); }
+  catch (error) {
+    if (error.code === 'INVALID_REPLY_TARGET' && item.reply) {
+      reply(null);
+      error.message = '原回复对象已不存在，本次未发表；已取消回复，正文草稿保留，请检查后重试。';
+    }
+    throw error;
+  }
   drafts.delete(path);
   $('body').value = '';
   reply(null);

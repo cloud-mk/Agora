@@ -41,6 +41,25 @@ async function ping(base, token) {
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) })).status;
 }
 
+test('revoking a client while consent is open prevents code issuance and permits a fresh authorization', async t => {
+  const s = openStore(':memory:');
+  const server = createAgoraServer(s, { tokens: [password] });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); s.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const options = await client(base);
+  const started = await startAuthorization(base, { ...options, redirectUrl: base + '/callback', scope: 'agora' });
+  const html = await (await fetch(started.authorizationUrl)).text();
+  const request = html.match(/name="request" value="([^"]+)"/)[1];
+  s.oauth.revokeClient(options.clientInformation.client_id);
+  const response = await fetch(base + '/consent', { method: 'POST', redirect: 'manual', headers: { Origin: base },
+    body: new URLSearchParams({ request, password }) });
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get('location'), null);
+  assert.equal(s.db.prepare('SELECT count(*) AS n FROM oauth_grants').get().n, 0);
+  assert.equal(await ping(base, (await authorize(base, options)).access_token), 200);
+});
+
 test('persistent OAuth stores only credential hashes, authenticates confidential clients and rolls back refresh failures', async t => {
   const s = openStore(':memory:');
   let now = Date.now();

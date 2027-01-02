@@ -1,16 +1,6 @@
-import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { verifyIntegrity } from './backup.mjs';
-
-export function requireCleanupDatabase(dbPath) {
-  const file = resolve(dbPath);
-  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error('Cleanup requires an existing Agora database file: ' + file);
-  }
-  verifyIntegrity(file);
-  return file;
-}
+import { requireExistingDatabase } from './backup.mjs';
 
 export function describeCleanup(db, dbPath, projectId, topicId, dryRun = true) {
   for (const id of [projectId, topicId]) {
@@ -37,7 +27,7 @@ export function describeCleanup(db, dbPath, projectId, topicId, dryRun = true) {
 }
 
 export function previewCleanup(dbPath, projectId, topicId) {
-  const file = requireCleanupDatabase(dbPath);
+  const file = requireExistingDatabase(dbPath);
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     db.exec('PRAGMA query_only=ON; BEGIN');

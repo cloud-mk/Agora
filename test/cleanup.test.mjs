@@ -93,7 +93,8 @@ test('clear CLI validates exact confirmations, previews targets, supports all sc
   const before = contents(s);
   for (const args of [['topic', 'clear', 'one', 'a'], ['topic', 'clear', 'one', 'a', '--confirm', 'one/b'],
     ['project', 'clear', 'one', '--confirm', 'ONE'], ['clear-all', '--confirm', 'delete-all'],
-    ['delete-all-projects', '--confirm', 'DELETE-ALL', '--dry-run', 'false']]) {
+    ['delete-all-projects', '--confirm', 'DELETE-ALL', '--dry-run', 'false'],
+    ['delete-all-projects', '--confirm', 'DELETE-ALL', '--dry-run']]) {
     assert.notEqual(cli(args).status, 0, args.join(' '));
     assert.equal(contents(s), before);
   }

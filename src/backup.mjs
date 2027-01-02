@@ -1,7 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+export function requireExistingDatabase(dbPath) {
+  const file = resolve(dbPath);
+  if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error('Expected an existing Agora database file: ' + file);
+  verifyIntegrity(file);
+  return file;
+}
 
 export function verifyIntegrity(filePath) {
   const checkDb = new DatabaseSync(filePath, { readOnly: true });
@@ -87,7 +94,10 @@ export function restoreDatabase(backupPath, targetDataDir) {
   const targetDbPath = join(targetDir, 'agora.sqlite');
 
   let srcDb;
+  let created = false;
   try {
+    writeFileSync(targetDbPath, '', { flag: 'wx', mode: 0o600 });
+    created = true;
     srcDb = new DatabaseSync(srcPath, { readOnly: true });
     srcDb.exec('PRAGMA busy_timeout = 5000;');
     srcDb.prepare('VACUUM INTO ?').run(targetDbPath);
@@ -109,7 +119,9 @@ export function restoreDatabase(backupPath, targetDataDir) {
     return { restored_dir: targetDir, db_path: targetDbPath };
   } catch (err) {
     if (srcDb) srcDb.close();
-    rmSync(targetDbPath, { force: true });
+    if (created) rmSync(targetDbPath, { force: true });
+    // Remove only our now-empty directory; never recursively remove other files.
+    rmdirSync(targetDir);
     throw err;
   }
 }

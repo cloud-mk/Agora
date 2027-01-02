@@ -8,6 +8,28 @@ import { openStore } from '../src/store.mjs';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
 import { testDirectory } from './helpers/temp.mjs';
 
+test('failed restore removes its own empty directory so the same path can be retried', () => {
+  const dir = testDirectory('restore-retry-'), file = join(dir, 'source.sqlite');
+  const s = openStore(file);
+  try {
+    s.createProject({ id: 'kept', name: 'Kept data' });
+    s.oauth.registerClient({ client_id: 'restore-fixture' }, 'https://example.org/mcp', Date.now());
+    s.db.exec("CREATE TRIGGER fail_restore BEFORE DELETE ON oauth_clients BEGIN SELECT RAISE(ABORT,'injected restore failure'); END");
+    const snapshot = join(dir, 'snapshot.sqlite'), target = join(dir, 'restored');
+    backupDatabase(file, snapshot);
+    assert.throws(() => restoreDatabase(snapshot, target), /injected restore failure/);
+    assert.equal(existsSync(target), false, 'failed restore must not block retry at the same target');
+    assert.equal(s.listProjects()[0].name, 'Kept data');
+    s.db.exec('DROP TRIGGER fail_restore');
+    backupDatabase(file, snapshot);
+    const restored = restoreDatabase(snapshot, target);
+    if (process.platform !== 'win32') assert.equal(statSync(restored.db_path).mode & 0o777, 0o600);
+    const check = openStore(restored.db_path);
+    try { assert.equal(check.listProjects()[0].name, 'Kept data'); }
+    finally { check.close(); }
+  } finally { s.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Linux Node 22 cold backups under a service user cover WAL, missing SHM and directory permissions', {
   skip: process.platform !== 'linux' || (process.getuid?.() === 0 && !process.env.AGORA_REQUIRE_SERVICE_USER),
 }, async t => {
