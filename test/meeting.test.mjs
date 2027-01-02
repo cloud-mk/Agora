@@ -61,9 +61,14 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     const defaultRules = JSON.parse(defaultEntry.content[0].text).rules.join('\n');
     assert.match(defaultRules, /latest_checkpoint_id/);
     assert.match(defaultRules, /full_bytes/);
+    assert.match(defaultRules, /agora_archive_context/);
+    assert.ok(!defaultRules.includes('discover existing open PRs'), 'detailed archival rules stay out of default entry');
     assert.ok(Buffer.byteLength(defaultRules, 'utf8') < 4000, 'default entry remains compact');
     assert.ok(!defaultRules.includes(MINUTES_REMINDER), 'archival details stay in the opt-in guide');
     assert.ok(guide.contents[0].text.includes(MINUTES_REMINDER));
+    assert.match(guide.contents[0].text, /writable=true/);
+    assert.match(guide.contents[0].text, /state=all/);
+    assert.match(guide.contents[0].text, /never blindly take the last comment/);
     assert.match(tools.find(x => x.name === 'agora_catch_up').description, /before_message_id/);
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });

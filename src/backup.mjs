@@ -116,12 +116,18 @@ export function restoreDatabase(backupPath, targetDataDir) {
     } finally { restoredDb.close(); }
     if (process.platform !== 'win32') chmodSync(targetDbPath, 0o600);
     verifyIntegrity(targetDbPath);
-    return { restored_dir: targetDir, db_path: targetDbPath };
+    return {
+      restored_dir: targetDir,
+      db_path: targetDbPath,
+      warning: 'OAuth grants were cleared (reauthorize clients). Restored topics retain backup-time archive bindings and instance markers; confirm which instance should continue before writing new minutes.',
+    };
   } catch (err) {
     if (srcDb) srcDb.close();
-    if (created) rmSync(targetDbPath, { force: true });
-    // Remove only our now-empty directory; never recursively remove other files.
-    rmdirSync(targetDir);
+    if (created) {
+      for (const suffix of ['', '-wal', '-shm', '-journal']) rmSync(targetDbPath + suffix, { force: true });
+    }
+    // Remove only our now-empty directory; never recursively remove other files or mask the original error.
+    try { rmdirSync(targetDir); } catch {}
     throw err;
   }
 }

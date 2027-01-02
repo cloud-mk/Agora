@@ -256,3 +256,96 @@ test('failed archive writes and invalid metadata roll back without fake success 
     assert.equal(s.getArchiveRepository(), archiveRepo, 'local data clearing preserves instance archive settings');
   } finally { s.close(); }
 });
+
+test('PR archival + branch switch keeps source github_issue_url editable while legacy Issue archives stay protected', () => {
+  const s = openStore(':memory:');
+  try {
+    s.configureArchive({ github_repo: archiveRepo });
+    // Case 1: Topic with no initial source Issue archives to PR, switches branch, then binds & updates source Issue.
+    s.createProject({ id: 'pr-only', name: 'PR Only', github_repo: sourceRepo });
+    s.createTopic({ project_id: 'pr-only', id: 't1', title: 'T1', development_branch: 'feat/v1',
+      github_pr_url: 'https://github.com/example/source/pull/1', archive_destination: 'pull_request' });
+    const r1 = { project_id: 'pr-only', topic_id: 't1' };
+    s.postMessage({ ...r1, author_name: 'A', body_md: 'PR discussion' });
+    record(s, r1, 'https://github.com/example/source/pull/1#issuecomment-10');
+    s.updateTopic('pr-only', 't1', { development_branch: 'feat/v2' });
+    assert.equal(s.getTopic('pr-only', 't1').github_pr_url, null);
+    assert.equal(s.updateTopic('pr-only', 't1', { github_issue_url: 'https://github.com/example/source/issues/50' }).github_issue_url,
+      'https://github.com/example/source/issues/50');
+    assert.equal(s.updateTopic('pr-only', 't1', { github_issue_url: 'https://github.com/example/source/issues/51' }).github_issue_url,
+      'https://github.com/example/source/issues/51');
+    // Case 2: Legacy checkpoint pointing directly to github_issue_url (including #issuecomment) remains locked with 409.
+    s.createTopic({ project_id: 'pr-only', id: 'legacy', title: 'Legacy',
+      github_issue_url: 'https://github.com/example/source/issues/9' });
+    const legacyMsg = s.postMessage({ project_id: 'pr-only', topic_id: 'legacy', author_name: 'A', body_md: 'Old minutes' }).message.id;
+    s.db.prepare(`INSERT INTO checkpoints(project_id,topic_id,covered_through_message_id,github_url,summary_md,recorded_by,created_at)
+      VALUES(?,?,?,?,?,?,?)`).run('pr-only', 'legacy', legacyMsg, 'https://github.com/example/source/issues/9#issuecomment-7', 'Legacy', 'A', Date.now());
+    assert.throws(() => s.updateTopic('pr-only', 'legacy', { github_issue_url: 'https://github.com/example/source/issues/10' }),
+      { code: 'CONFLICT', status: 409 });
+    assert.throws(() => s.updateTopic('pr-only', 'legacy', { github_issue_url: null }), { code: 'CONFLICT', status: 409 });
+    assert.equal(s.updateTopic('pr-only', 'legacy', { github_issue_url: 'https://github.com/Example/Source/issues/9/' }).github_issue_url,
+      'https://github.com/example/source/issues/9');
+  } finally { s.close(); }
+});
+
+test('archiveContext reports writability while preserving read-only bindings, checks source repo for Draft PR, and uses 409 for archive conflicts', async t => {
+  const s = openStore(':memory:');
+  let server;
+  t.after(async () => {
+    if (server) await new Promise(resolve => server.close(resolve));
+    s.close();
+  });
+  s.configureArchive({ github_repo: archiveRepo });
+  // Project without github_repo must not suggest Draft PR.
+  s.createProject({ id: 'nosrc', name: 'No Source' });
+  s.createTopic({ project_id: 'nosrc', id: 't', title: 'T', development_branch: 'feat/local' });
+  const noSrcCtx = s.archiveContext({ project_id: 'nosrc', topic_id: 't' });
+  assert.equal(noSrcCtx.writable, true);
+  assert.equal(noSrcCtx.suggest_draft_pr, false);
+
+  // Closed topic & archived project return writable=false, status=read_only, yet keep target_url & markers for historical reads.
+  const room = setup(s);
+  const url = 'https://github.com/example/private-minutes/issues/301#issuecomment-9';
+  record(s, room, url);
+  const openCtx = s.archiveContext(room);
+  assert.equal(openCtx.writable, true);
+  assert.equal(openCtx.status, 'ready');
+  s.updateTopic(room.project_id, room.topic_id, { status: 'closed' });
+  const closedCtx = s.archiveContext(room);
+  assert.equal(closedCtx.writable, false);
+  assert.equal(closedCtx.topic_status, 'closed');
+  assert.equal(closedCtx.status, 'read_only');
+  assert.equal(closedCtx.suggest_draft_pr, false);
+  assert.equal(closedCtx.target_url, openCtx.target_url);
+  assert.equal(closedCtx.archive_issue_url, openCtx.archive_issue_url);
+  assert.equal(closedCtx.lookup_marker, openCtx.lookup_marker);
+  assert.equal(closedCtx.history_lookup_marker, openCtx.history_lookup_marker);
+  assert.equal(closedCtx.latest_archive_url, url);
+  s.updateTopic(room.project_id, room.topic_id, { status: 'open' });
+  s.updateProject(room.project_id, { status: 'archived' });
+  const archivedCtx = s.archiveContext(room);
+  assert.equal(archivedCtx.writable, false);
+  assert.equal(archivedCtx.project_status, 'archived');
+  assert.equal(archivedCtx.status, 'read_only');
+  assert.equal(archivedCtx.target_url, openCtx.target_url);
+  s.updateProject(room.project_id, { status: 'active' });
+
+  // Archive CONFLICT errors return HTTP 409 via store and REST PATCH.
+  s.createTopic({ project_id: 'source', id: 'other', title: 'Other' });
+  assert.throws(() => s.updateTopic('source', 'update', { archive_issue_url: null }), { code: 'CONFLICT', status: 409 });
+  assert.throws(() => s.updateTopic('source', 'other', { archive_issue_url: openCtx.archive_issue_url }), { code: 'CONFLICT', status: 409 });
+  server = createAgoraServer(s, { tokens: ['Conflict409Fixture'] });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const headers = { Authorization: 'Bearer Conflict409Fixture', 'Content-Type': 'application/json' };
+  const rUnbind = await fetch(base + '/api/v1/projects/source/topics/update', {
+    method: 'PATCH', headers, body: JSON.stringify({ archive_issue_url: null }),
+  });
+  assert.equal(rUnbind.status, 409);
+  assert.equal((await rUnbind.json()).error, 'CONFLICT');
+  const rDup = await fetch(base + '/api/v1/projects/source/topics/other', {
+    method: 'PATCH', headers, body: JSON.stringify({ archive_issue_url: openCtx.archive_issue_url }),
+  });
+  assert.equal(rDup.status, 409);
+  assert.equal((await rDup.json()).error, 'CONFLICT');
+});

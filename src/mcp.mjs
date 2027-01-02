@@ -35,7 +35,7 @@ const actions = {
   })),
   list_topics: tool('Find a topic and pending counts.', { project_id: slug, status: topicStatus },
     (s, a) => ({ topics: s.listTopics(a.project_id, a) })),
-  archive_context: tool('Locate minutes targets from persisted metadata. Read-only: reports bindings, saved choice and instance/history markers. An unbound PR needs GitHub discovery first; unbound historical Issue matches need a resume/new-meeting choice. Read the guide; verify visibility, access and PR head with your GitHub tools. Never fall back publicly.', room,
+  archive_context: tool('Locate minutes targets and writable status from persisted metadata. Read-only: check writable before writing GitHub; reports bindings, saved choice and v2/v1 markers. Read the full guide for PR discovery, REST list matching and history lookup. Never fall back publicly.', room,
     (s, a) => s.archiveContext(a)),
   configure_archive: tool('Set the instance default private archive repository once, only with user authorization. Verify that it exists, is private and writable through your GitHub tools first; Agora does not check GitHub or store credentials. Existing bound archives are preserved.', {
     github_repo: text.nullable(),
@@ -66,7 +66,7 @@ const actions = {
     return topic_id ? { topic: receipt(s.updateTopic(project_id, topic_id, fields)) }
       : { project: receipt(s.updateProject(project_id, fields)) };
   }, true),
-  record_checkpoint: tool('After successful GitHub archival to the selected archive target only. Use archive_context first, full-page coverage and next_after_id. PR minutes require an ordinary Conversation Comment URL. Retry with the existing URL.', {
+  record_checkpoint: tool('After successful GitHub archival to a writable, selected archive target only. Use agora_archive_context first, full-page coverage and next_after_id. PR minutes require an ordinary Conversation Comment URL. Retry with the existing URL without posting duplicates.', {
     ...room, covered_through_message_id: id, coverage: text, github_url: text, summary_md: text, recorded_by: text,
   }, (s, a) => ({ checkpoint: s.recordCheckpoint(a) }), true),
   export_markdown: tool('Markdown originals by default. include_checkpoints=true adds historical minutes after their covered messages in full/range exports. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {

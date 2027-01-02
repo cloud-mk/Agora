@@ -522,8 +522,10 @@ export function openStore(dbPath) {
     if (github_issue_url !== undefined) {
       sets.push('github_issue_url = ?');
       const issue = githubIssue(github_issue_url, project, true);
-      if (!topic.archive_issue_url && !topic.github_pr_url && getLatestCheckpoint(projectId, topicId) &&
-          issue !== githubIssue(getTopic(projectId, topicId).github_issue_url, project, true)) {
+      const currentIssue = githubIssue(topic.github_issue_url, project, true);
+      if (currentIssue && issue !== currentIssue && db.prepare(`SELECT 1 FROM checkpoints
+        WHERE project_id=? AND topic_id=? AND (github_url=? OR instr(github_url,? || '#')=1) LIMIT 1`)
+        .get(projectId, topicId, currentIssue, currentIssue)) {
         throw new AgoraError('CONFLICT', 'Keep the archived issue or create a new topic.', 409);
       }
       args.push(issue);
@@ -550,14 +552,14 @@ export function openStore(dbPath) {
       if (issue?.base !== topic.archive_issue_url && topic.archive_issue_url && db.prepare(`SELECT 1 FROM checkpoints
         WHERE project_id=? AND topic_id=? AND (github_url=? OR instr(github_url,? || '#')=1) LIMIT 1`)
         .get(projectId, topicId, topic.archive_issue_url, topic.archive_issue_url)) {
-        throw new AgoraError('CONFLICT', 'Keep the established archive Issue; historical URLs are not migrated automatically.');
+        throw new AgoraError('CONFLICT', 'Keep the established archive Issue; historical URLs are not migrated automatically.', 409);
       }
       if (issue && issue.base !== topic.archive_issue_url && issue.repository !== getArchiveRepository()?.toLowerCase()) {
         throw new AgoraError('GITHUB_URL_MISMATCH', 'Archive Issue must belong to the configured private archive repository.');
       }
       if (issue) {
         const conflict = db.prepare('SELECT project_id,id FROM topics WHERE archive_issue_url=? AND NOT(project_id=? AND id=?)').get(issue.base, projectId, topicId);
-        if (conflict) throw new AgoraError('CONFLICT', `Archive Issue is already bound to ${conflict.project_id}/${conflict.id}.`);
+        if (conflict) throw new AgoraError('CONFLICT', `Archive Issue is already bound to ${conflict.project_id}/${conflict.id}.`, 409);
       }
       archive.archive_issue_url = issue?.base ?? null;
     }
@@ -597,21 +599,24 @@ export function openStore(dbPath) {
 
   function archiveContext({ project_id, topic_id }) {
     const project = getProject(project_id), topic = getTopic(project_id, topic_id);
+    const canWrite = project.status === 'active' && topic.status === 'open';
     const repository = topic.archive_issue_url ? githubTarget(topic.archive_issue_url).repository : getArchiveRepository();
     const destination = topic.archive_destination ?? (topic.github_pr_url ? null : 'private_issue');
     let status, target;
     if (!destination) status = 'needs_choice';
     else if (destination === 'pull_request') { target = topic.github_pr_url; status = target ? 'ready' : 'needs_pr'; }
     else { target = topic.archive_issue_url; status = target ? 'ready' : repository ? 'needs_issue' : 'needs_configuration'; }
+    if (!canWrite) status = 'read_only';
     const scope = `project=${project_id} topic=${topic_id} source=${project.github_repo?.toLowerCase() ?? 'none'}`;
     const marker = `<!-- agora-archive:v2 ${scope} instance=${topic.archive_instance_id} -->`;
     return {
-      project_id, topic_id, source_repository: project.github_repo, source_issue_url: topic.github_issue_url,
+      project_id, topic_id, project_status: project.status, topic_status: topic.status, writable: canWrite,
+      source_repository: project.github_repo, source_issue_url: topic.github_issue_url,
       development_branch: topic.development_branch, github_pr_url: topic.github_pr_url,
       private_archive_repository: repository, archive_issue_url: topic.archive_issue_url,
       destination, selection: topic.archive_destination ? 'saved' : destination ? 'default' : 'required',
       status, target_url: target ?? null, fallback_allowed: false, verification_required: true,
-      suggest_draft_pr: !!topic.development_branch && !topic.github_pr_url && !topic.archive_destination,
+      suggest_draft_pr: canWrite && !!project.github_repo && !!topic.development_branch && !topic.github_pr_url && !topic.archive_destination,
       lookup_marker: marker, history_lookup_marker: `<!-- agora-archive:v1 ${scope} -->`,
       suggested_issue_title: Array.from(`[${project.github_repo ?? project_id}] ${project.name} / ${topic.title}`).slice(0, 240).join(''),
       latest_archive_url: getLatestCheckpoint(project_id, topic_id)?.github_url ?? null,

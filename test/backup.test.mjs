@@ -23,6 +23,8 @@ test('failed restore removes its own empty directory so the same path can be ret
     s.db.exec('DROP TRIGGER fail_restore');
     backupDatabase(file, snapshot);
     const restored = restoreDatabase(snapshot, target);
+    assert.match(restored.warning, /OAuth/);
+    assert.match(restored.warning, /archive bindings/);
     if (process.platform !== 'win32') assert.equal(statSync(restored.db_path).mode & 0o777, 0o600);
     const check = openStore(restored.db_path);
     try { assert.equal(check.listProjects()[0].name, 'Kept data'); }
