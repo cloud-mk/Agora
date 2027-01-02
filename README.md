@@ -78,11 +78,13 @@ node src/cli.mjs topic update garden water --branch feat/water --pr https://gith
 node src/cli.mjs topic update garden water --archive-destination private_issue
 ```
 
-先由助手通过自己的 GitHub 连接验证私人仓库存在、确为私有且可写，再用 `agora_configure_archive` 保存 `github_repo`；网页和 CLI 也只保存设置，不能替代验证。`agora_update_meta` 的议题字段为 `archive_issue_url`、`development_branch`、`github_pr_url`、`archive_destination`（`private_issue` / `pull_request` / `null`）。`github_issue_url` 仍指向源项目的需求 Issue。PR 需属于源项目仓库，且头分支与 `development_branch` 一致；远端状态由助手核对。
+先由助手通过自己的 GitHub 连接验证私人仓库存在、确为私有且可写，再用 `agora_configure_archive` 保存 `github_repo`；网页和 CLI 也只保存设置，不能替代验证。`agora_update_meta` 的议题字段为 `archive_issue_url`、`development_branch`、`github_pr_url`、`archive_destination`（`private_issue` / `pull_request` / `null`）。新绑定的私人 Issue 必须属于当前全局配置仓库，当前不支持按议题另选其他私人仓库；已绑定的位置可保留在更早配置的仓库。`github_issue_url` 仍指向源项目的需求 Issue。PR 需属于源项目仓库，且头分支与 `development_branch` 一致；远端状态由助手核对。
 
-说「整理本次会议纪要」或「读取 Agora/update 最新会议纪要」时，助手从房间／议题元数据定位，无需跨会话记住 URL。`agora_archive_context` 返回目标、已保存选择、缺失设置、稳定查找标记和最新归档链接。先读取最新检查点及后续发言，只在需要历史时再查 GitHub。有当前 PR 但未保存选择时先询问，选定后在适用范围内复用；PR 或分支改变会取消原 PR 选择。只有分支、没有 PR 时可建议 Draft PR，不会仅因整理纪要就自动创建。
+说「整理本次会议纪要」或「读取 Agora/update 最新会议纪要」时，助手从房间／议题元数据定位，无需跨会话记住 URL。`agora_archive_context` 返回目标、已保存选择、缺失设置、稳定查找标记和最新归档链接。先读取最新检查点及后续发言，只在需要历史时再查 GitHub。已知 `development_branch`、尚未登记 PR 时，先用自有 GitHub 工具查询源仓库中同一 head 分支的开放 PR（含 Draft），核对 PR 及 head 都属于源仓库：唯一匹配就登记 `github_pr_url`，没有匹配才建议 Draft PR，多个匹配则请主持人确认。`suggest_draft_pr` 仅是查无匹配后的建议条件，服务本身不查询 GitHub。发现 PR 后尚未保存归档选择才询问；已明确选择继续复用，PR 或分支改变会取消原 PR 选择。不会仅因整理纪要就自动创建 PR。
 
-首次私人归档先按 `lookup_marker` 查找 Issue 正文：唯一匹配就复用，无匹配才在纪要授权内创建并绑定，多个匹配则报告歧义。后续始终复用已绑定 Issue。GitHub 写入成功后才登记检查点；超时先查找本次归档标记并核对内容，登记失败沿用已成功的 URL，避免重复评论。缺少配置、权限或明确目标时停止，不回退到公开 Issue、Discussion 或 PR。服务只核对 URL、元数据和连续读取范围，**不保存 GitHub 凭证，也不代查远端权限、内容或可见性**。
+私人归档已绑定时直接复用。未绑定时先在 Issue 正文查 `lookup_marker`：它含每次创建议题独有的持久标识，唯一匹配可用于正常续会和失败重试。无匹配再查同房间／议题／源仓库的 `history_lookup_marker`（兼容旧版 v1 标记）：发现历史匹配，即使只有一个，也先确认是延续旧会议还是开启新会议。延续则绑定选中的旧 Issue；新会议使用本次独立标记创建新 Issue，正文同时包含两种标记，之后始终复用。两种查找均无匹配时才直接在纪要授权内创建；当前标记匹配多个 Issue 时停止并报告歧义。清空消息保留标识和绑定，删除重建议题会生成新标识；升级、重启及快照恢复不改变已分配的标识，不移动历史检查点或链接。
+
+GitHub 写入成功后才登记检查点；超时先查找本次归档标记并核对内容，登记失败沿用已成功的 URL，避免重复评论。缺少配置、权限或明确目标时停止，不回退到公开 Issue、Discussion 或 PR。服务只核对 URL、元数据和连续读取范围，**不保存 GitHub 凭证，也不代查远端权限、内容或可见性**。
 
 升级时保留已有纪要、需求 Issue 绑定和历史 URL，不自动迁移。新纪要不再隐式写回需求 Issue，须配置私人归档或明确选择已绑定的 PR；旧记录仍可读、导出和原样重试。更改默认私人仓库不移动已有绑定，有历史纪要的私人 Issue 不能直接替换或解绑。
 
@@ -117,6 +119,8 @@ node src/cli.mjs delete-all-projects --confirm DELETE-ALL
 先用 `--dry-run` 核对目标数据库路径、受影响范围、删除数量和保留内容，再提供完全匹配的 `--confirm`，两者不可同时使用。清理和预览要求数据库文件已存在且完整；路径写错时拒绝操作，不创建新库。预览只读，不初始化或迁移旧库。实际操作在单个事务内完成，失败整体回滚。命令不自动累积备份，管理员按需先用现有 `backup` 保存快照。清空后旧续读位置返回明确的重新进入提示；网页手动刷新会重新载入，保留未发送正文并取消失效的回复对象，发送时才发现目标失效也会取消引用并保留正文。其他议题的续读不受影响，消息编号不重复使用。
 
 OAuth 访问令牌有效 1 小时；刷新令牌从最后一次成功刷新起连续 180 天未使用才失效，每次刷新换发新令牌并废止旧令牌。客户端注册没有固定 30 天期限；超过 30 天且没有有效授权的废弃注册可在后续注册时清理，不启动定时任务。OAuth 注册、授权与令牌摘要复用现有 SQLite；临时授权请求、一次性授权码、网页登录和密码失败计数仍在内存。`oauth list` 仅列客户端与授权状态；`oauth revoke <client_id>` 立即撤销该客户端的访问、刷新和此前待兑换的授权码，不影响其他客户端、静态密码或讨论数据。重新授权仍可使用同一客户端。
+
+密码检查先完成恒定时间比对，正确的静态密码始终通过此项检查，且不累计或清除同来源的错误计数。错误密码按直接连接地址累计，前 10 次返回 401，达到原阈值后返回 429；计数一分钟未续写即过期。多个客户端经同一反代地址访问时可共用错误计数，正确密码的网页登录、同意授权及静态 Bearer HTTP/MCP 不被连坐。来源校验、网页会话与 OAuth 有效期仍照常检查；不读取 `X-Forwarded-For` / `X-Real-IP`。这只是错误响应限流，每次仍会比对密码，不承担大流量攻击防御。远程部署建议强随机密码，可用 `token generate` 生成；大流量限制按实际需要由边缘代理处理。
 
 房间背景 `description` 和议题背景 `context` 新写入各限 4 KiB（UTF-8 字节），长资料可放在发言中。历史超长背景保留原文，更新其他字段不受影响。`catch_up` 将背景与纪要计入默认 32 KiB 软预算；背景和首条长发言仍可能超预算。批量取原文前可参考 `compact` 返回的 `full_bytes` 控制数量，确需全文时单独读或导出。
 

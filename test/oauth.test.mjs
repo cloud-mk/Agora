@@ -60,6 +60,46 @@ test('revoking a client while consent is open prevents code issuance and permits
   assert.equal(await ping(base, (await authorize(base, options)).access_token), 200);
 });
 
+test('correct passwords remain usable across shared-source failures without resetting the error bucket', async t => {
+  const s = openStore(':memory:');
+  let now = Date.now();
+  const server = createAgoraServer(s, { tokens: [password], now: () => now });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); s.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const options = await client(base), token = await authorize(base, options);
+  const login = () => fetch(base + '/login', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }) });
+  const originalSession = await login(), cookie = originalSession.headers.get('set-cookie').split(';')[0];
+  const api = () => fetch(base + '/api/v1/projects', { headers: { Authorization: 'Bearer ' + password } });
+  let wrongNumber = 0;
+  const wrong = () => fetch(base + '/api/v1/projects', { headers: { Authorization: 'Bearer incorrect',
+    'User-Agent': 'shared-proxy-client-' + ++wrongNumber, 'X-Forwarded-For': '192.0.2.' + wrongNumber, 'X-Real-IP': '198.51.100.' + wrongNumber } });
+  for (let i = 0; i < 10; i++) assert.equal((await wrong()).status, 401);
+  assert.equal((await wrong()).status, 429, 'forwarded headers must not change the failure source');
+  assert.equal((await login()).status, 200, 'correct browser login survives other clients failures');
+  assert.equal((await wrong()).status, 429, 'successful login must not reset other clients failures');
+  assert.equal((await api()).status, 200);
+  assert.equal(await ping(base, password), 200, 'static Bearer MCP remains usable');
+  const fresh = await authorize(base, options);
+  assert.equal(await ping(base, fresh.access_token), 200, 'valid consent can still issue a working token');
+  assert.equal((await wrong()).status, 429, 'correct consent and Bearer requests do not reset failures');
+  assert.equal((await fetch(base + '/api/v1/projects', { headers: { Cookie: cookie } })).status, 200);
+  assert.equal(await ping(base, token.access_token), 200, 'existing OAuth access is unchanged');
+  assert.equal((await fetch(base + '/login', { method: 'POST', headers: { Origin: 'https://untrusted.example', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }) })).status, 403, 'source validation still applies to correct passwords');
+  now += 61_000;
+  for (let i = 0; i < 5; i++) assert.equal((await wrong()).status, 401);
+  assert.equal((await api()).status, 200);
+  for (let i = 0; i < 5; i++) assert.equal((await wrong()).status, 401);
+  assert.equal((await wrong()).status, 429, 'a correct password also preserves a partially filled failure bucket');
+  now += 3_600_000;
+  for (let i = 0; i < 10; i++) assert.equal((await wrong()).status, 401);
+  assert.equal(await ping(base, token.access_token), 401, 'expired OAuth cannot fall back to static authentication');
+  assert.equal((await wrong()).status, 429);
+  assert.equal((await api()).status, 200);
+});
+
 test('persistent OAuth stores only credential hashes, authenticates confidential clients and rolls back refresh failures', async t => {
   const s = openStore(':memory:');
   let now = Date.now();

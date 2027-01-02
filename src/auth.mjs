@@ -79,14 +79,11 @@ export function access({ tokens = [], now = Date.now, oauth } = {}, origin) {
   const cookieId = req => req.headers.cookie?.split(/;\s*/).find(s => s.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
 
   function password(req, value) {
+    const supplied = digest(typeof value === 'string' ? value : '');
+    if (hashes.some(h => timingSafeEqual(h, supplied))) return 200;
     const ip = req.socket.remoteAddress;
     const count = failures.get(ip) ?? 0;
     if (count >= 10) return 429;
-    const supplied = digest(typeof value === 'string' ? value : '');
-    if (hashes.some(h => timingSafeEqual(h, supplied))) {
-      failures.remove(ip);
-      return 200;
-    }
     failures.set(ip, count + 1, minute);
     return 401;
   }

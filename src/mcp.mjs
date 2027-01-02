@@ -35,7 +35,7 @@ const actions = {
   })),
   list_topics: tool('Find a topic and pending counts.', { project_id: slug, status: topicStatus },
     (s, a) => ({ topics: s.listTopics(a.project_id, a) })),
-  archive_context: tool('Locate minutes targets from persisted metadata. Read-only: reports private Issue/current PR, saved choice, missing setup and stable lookup marker. Verify GitHub visibility, access and PR head with your own GitHub tools before writing; never fall back publicly.', room,
+  archive_context: tool('Locate minutes targets from persisted metadata. Read-only: reports bindings, saved choice and instance/history markers. An unbound PR needs GitHub discovery first; unbound historical Issue matches need a resume/new-meeting choice. Read the guide; verify visibility, access and PR head with your GitHub tools. Never fall back publicly.', room,
     (s, a) => s.archiveContext(a)),
   configure_archive: tool('Set the instance default private archive repository once, only with user authorization. Verify that it exists, is private and writable through your GitHub tools first; Agora does not check GitHub or store credentials. Existing bound archives are preserved.', {
     github_repo: text.nullable(),

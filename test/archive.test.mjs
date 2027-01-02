@@ -57,6 +57,38 @@ test('private archive bindings are independent of source Issues and remain stabl
   } finally { s.close(); }
 });
 
+test('recreated topics get a distinct archive marker while clears and normal retries retain their binding', () => {
+  const s = openStore(':memory:');
+  try {
+    let room = setup(s);
+    s.configureArchive({ github_repo: archiveRepo });
+    for (const remove of [() => s.deleteTopic('source', 'update'), () => s.deleteProject('source'), () => s.deleteAllProjects()]) {
+      const before = s.archiveContext(room);
+      assert.equal(before.history_lookup_marker, '<!-- agora-archive:v1 project=source topic=update source=example/source -->');
+      assert.equal(s.archiveContext(room).lookup_marker, before.lookup_marker, 'ordinary lookup is stable');
+      remove();
+      if (!s.listProjects().length) room = setup(s);
+      else s.createTopic({ project_id: 'source', id: 'update', title: 'New meeting' });
+      const after = s.archiveContext(room);
+      assert.notEqual(after.lookup_marker, before.lookup_marker, 'recreated topic must not silently match the old meeting');
+      assert.equal(after.history_lookup_marker, before.history_lookup_marker, 'old meetings remain discoverable for an explicit resume choice');
+      assert.equal(after.archive_issue_url, null);
+    }
+    s.postMessage({ ...room, author_name: 'A', body_md: 'New meeting body' });
+    const url = 'https://github.com/example/private-minutes/issues/280#issuecomment-8';
+    const first = record(s, room, url), bound = s.archiveContext(room);
+    assert.equal(record(s, room, url).id, first.id);
+    assert.equal(s.db.prepare('SELECT count(*) AS n FROM checkpoints').get().n, 1);
+    s.clearTopic('source', 'update');
+    const cleared = s.archiveContext(room);
+    assert.equal(cleared.lookup_marker, bound.lookup_marker);
+    assert.equal(cleared.target_url, bound.target_url);
+    s.postMessage({ ...room, author_name: 'A', body_md: 'Continue after local clear' });
+    record(s, room, url, 'Continue in the same archive');
+    assert.equal(s.archiveContext(room).target_url, bound.target_url);
+  } finally { s.close(); }
+});
+
 test('PR minutes require a saved choice and an ordinary comment on the verified current binding', () => {
   const s = openStore(':memory:');
   try {
@@ -97,6 +129,13 @@ test('PR minutes require a saved choice and an ordinary comment on the verified 
     assert.equal(next.destination, 'private_issue');
     assert.equal(next.suggest_draft_pr, true);
     assert.equal(s.db.prepare('SELECT count(*) AS n FROM checkpoints').get().n, 2);
+    s.createTopic({ project_id: 'source', id: 'explicit-private', title: 'Explicit private archive',
+      development_branch: 'feat/private', archive_destination: 'private_issue' });
+    s.updateTopic('source', 'explicit-private', { github_pr_url: 'https://github.com/example/source/pull/13' });
+    const discovered = s.archiveContext({ project_id: 'source', topic_id: 'explicit-private' });
+    assert.equal(discovered.selection, 'saved', 'discovering a verified PR must not discard an explicit private destination');
+    assert.equal(discovered.destination, 'private_issue');
+    assert.equal(discovered.status, 'needs_issue', 'a saved choice does not prompt again when PR metadata is filled');
   } finally { s.close(); }
 });
 
@@ -110,10 +149,16 @@ test('old archive records and URLs survive migration, retries, new private archi
     s.db.prepare(`INSERT INTO checkpoints(project_id,topic_id,covered_through_message_id,github_url,summary_md,recorded_by,created_at)
       VALUES(?,?,?,?,?,?,?)`).run('source', 'update', page.next_after_id, legacyUrl, 'Legacy summary', 'A', Date.now());
     const before = s.catchUp(room);
+    delete before.topic.archive_instance_id;
     s.db.exec('DROP INDEX idx_topic_archive_issue; DROP TABLE archive_settings');
-    for (const name of ['archive_issue_url', 'github_pr_url', 'development_branch', 'archive_destination']) s.db.exec('ALTER TABLE topics DROP COLUMN ' + name);
+    for (const name of ['archive_issue_url', 'github_pr_url', 'development_branch', 'archive_destination', 'archive_instance_id']) s.db.exec('ALTER TABLE topics DROP COLUMN ' + name);
     s.close(); s = openStore(file);
-    assert.deepEqual(s.catchUp(room), before);
+    const after = s.catchUp(room), migratedMarker = s.archiveContext(room).lookup_marker;
+    assert.match(after.topic.archive_instance_id, /^[a-f0-9]{32}$/);
+    delete after.topic.archive_instance_id;
+    assert.deepEqual(after, before);
+    s.close(); s = openStore(file);
+    assert.equal(s.archiveContext(room).lookup_marker, migratedMarker, 'upgrade identity is assigned once and survives restart');
     const old = record(s, room, legacyUrl, 'Legacy summary');
     assert.equal(old.deduplicated, true);
     assert.throws(() => record(s, room, legacyUrl, 'New summary'), { code: 'ARCHIVE_NOT_CONFIGURED' });
@@ -126,6 +171,7 @@ test('old archive records and URLs survive migration, retries, new private archi
     restored = openStore(restoreDatabase(snapshot, join(dir, 'restored')).db_path);
     assert.equal(restored.getArchiveRepository(), archiveRepo);
     assert.equal(restored.archiveContext(room).target_url, url);
+    assert.equal(restored.archiveContext(room).lookup_marker, migratedMarker);
     assert.equal(restored.catchUp(room).latest_checkpoint.summary_md, 'New summary');
   } finally { restored?.close(); s?.close(); rmSync(dir, { recursive: true, force: true }); }
 });

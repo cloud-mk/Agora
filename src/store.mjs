@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { openOAuthStore } from './oauth.mjs';
 import { describeCleanup } from './cleanup.mjs';
 
@@ -213,6 +213,7 @@ export function openStore(dbPath) {
       github_pr_url TEXT,
       development_branch TEXT,
       archive_destination TEXT,
+      archive_instance_id TEXT,
       status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -282,9 +283,10 @@ export function openStore(dbPath) {
   db.exec('BEGIN IMMEDIATE');
   try {
     const columns = new Set(db.prepare('PRAGMA table_info(topics)').all().map(c => c.name));
-    for (const name of ['archive_issue_url', 'github_pr_url', 'development_branch', 'archive_destination']) {
+    for (const name of ['archive_issue_url', 'github_pr_url', 'development_branch', 'archive_destination', 'archive_instance_id']) {
       if (!columns.has(name)) db.exec(`ALTER TABLE topics ADD COLUMN ${name} TEXT`);
     }
+    db.exec('UPDATE topics SET archive_instance_id=lower(hex(randomblob(16))) WHERE archive_instance_id IS NULL');
     db.exec(`CREATE TABLE IF NOT EXISTS archive_settings (id INTEGER PRIMARY KEY CHECK(id=1), github_repo TEXT);
       INSERT OR IGNORE INTO archive_settings(id,github_repo) VALUES(1,NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_archive_issue ON topics(archive_issue_url) WHERE archive_issue_url IS NOT NULL;`);
@@ -496,9 +498,9 @@ export function openStore(dbPath) {
     }
     const ts = nowMs();
     db.prepare(
-      `INSERT INTO topics (project_id, id, title, context, github_issue_url, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
-    ).run(project_id, id, cleanTitle, context, issueUrl ?? null, ts, ts);
+      `INSERT INTO topics (project_id, id, title, context, github_issue_url, archive_instance_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+    ).run(project_id, id, cleanTitle, context, issueUrl ?? null, randomBytes(16).toString('hex'), ts, ts);
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(ts, project_id);
     if (Object.values(archiveFields).some(value => value !== undefined)) updateTopic(project_id, id, archiveFields);
     return getTopic(project_id, id);
@@ -601,7 +603,8 @@ export function openStore(dbPath) {
     if (!destination) status = 'needs_choice';
     else if (destination === 'pull_request') { target = topic.github_pr_url; status = target ? 'ready' : 'needs_pr'; }
     else { target = topic.archive_issue_url; status = target ? 'ready' : repository ? 'needs_issue' : 'needs_configuration'; }
-    const marker = `<!-- agora-archive:v1 project=${project_id} topic=${topic_id} source=${project.github_repo?.toLowerCase() ?? 'none'} -->`;
+    const scope = `project=${project_id} topic=${topic_id} source=${project.github_repo?.toLowerCase() ?? 'none'}`;
+    const marker = `<!-- agora-archive:v2 ${scope} instance=${topic.archive_instance_id} -->`;
     return {
       project_id, topic_id, source_repository: project.github_repo, source_issue_url: topic.github_issue_url,
       development_branch: topic.development_branch, github_pr_url: topic.github_pr_url,
@@ -609,7 +612,7 @@ export function openStore(dbPath) {
       destination, selection: topic.archive_destination ? 'saved' : destination ? 'default' : 'required',
       status, target_url: target ?? null, fallback_allowed: false, verification_required: true,
       suggest_draft_pr: !!topic.development_branch && !topic.github_pr_url && !topic.archive_destination,
-      lookup_marker: marker,
+      lookup_marker: marker, history_lookup_marker: `<!-- agora-archive:v1 ${scope} -->`,
       suggested_issue_title: Array.from(`[${project.github_repo ?? project_id}] ${project.name} / ${topic.title}`).slice(0, 240).join(''),
       latest_archive_url: getLatestCheckpoint(project_id, topic_id)?.github_url ?? null,
     };
