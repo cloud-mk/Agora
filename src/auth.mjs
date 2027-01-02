@@ -121,6 +121,7 @@ export function access({ tokens = [], now = Date.now, oauth } = {}, origin) {
       if (!validUrl(params.redirectUri) || !/^[\w-]{43}$/.test(params.codeChallenge)) {
         throw new InvalidRequestError('Use a valid callback and S256 challenge.');
       }
+      oauth.protectAuthorization(client.client_id, resource, client.generation, now());
       const id = random();
       const grant = { ...params, clientId: client.client_id, generation: client.generation, name: client.client_name || 'MCP client' };
       pending.set(id, grant, 5 * minute);
@@ -161,6 +162,7 @@ export function access({ tokens = [], now = Date.now, oauth } = {}, origin) {
       const status = password(req, req.body.password);
       if (status === 429) return res.status(429).send('尝试过多，请一分钟后再试。');
       if (status !== 200) return res.status(status).type('html').send(consent(id, grant, true));
+      oauth.protectAuthorization(grant.clientId, resource, grant.generation, now(), 2 * minute);
       const code = random();
       codes.set(code, grant, 2 * minute);
       callback.searchParams.set('code', code);

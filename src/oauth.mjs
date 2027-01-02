@@ -10,7 +10,8 @@ export function openOAuthStore(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS oauth_clients (
       id TEXT PRIMARY KEY, metadata TEXT NOT NULL, resource TEXT NOT NULL,
-      created_at INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0
+      created_at INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
+      authorization_until INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS oauth_grants (
       refresh_hash TEXT PRIMARY KEY,
@@ -20,6 +21,13 @@ export function openOAuthStore(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_oauth_grants_client ON oauth_grants(client_id);
   `);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!db.prepare('PRAGMA table_info(oauth_clients)').all().some(c => c.name === 'authorization_until')) {
+      db.exec('ALTER TABLE oauth_clients ADD COLUMN authorization_until INTEGER NOT NULL DEFAULT 0');
+    }
+    db.exec('COMMIT');
+  } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
   function atomic(fn) {
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; }
@@ -30,8 +38,8 @@ export function openOAuthStore(db) {
   }
   function prune(now) {
     db.prepare('DELETE FROM oauth_grants WHERE refresh_until <= ?').run(now);
-    db.prepare(`DELETE FROM oauth_clients WHERE created_at <= ? AND NOT EXISTS
-      (SELECT 1 FROM oauth_grants g WHERE g.client_id=oauth_clients.id)`).run(now - 30 * day);
+    db.prepare(`DELETE FROM oauth_clients WHERE created_at <= ? AND authorization_until <= ? AND NOT EXISTS
+      (SELECT 1 FROM oauth_grants g WHERE g.client_id=oauth_clients.id)`).run(now - 30 * day, now);
   }
   function insert(clientId, pair, scopes, now) {
     db.prepare(`INSERT INTO oauth_grants(refresh_hash,client_id,access_hash,scopes,access_until,refresh_until)
@@ -47,14 +55,25 @@ export function openOAuthStore(db) {
       return atomic(() => {
         prune(now);
         if (db.prepare('SELECT count(*) AS n FROM oauth_clients').get().n >= 512) {
-          throw new InvalidClientMetadataError('Client capacity reached. Reuse an existing client; inactive registrations are cleaned after 30 days.');
+          const unused = db.prepare(`SELECT c.id FROM oauth_clients c WHERE c.authorization_until <= ?
+            AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id=c.id AND g.refresh_until>?)
+            ORDER BY c.created_at,c.id LIMIT 1`).get(now, now);
+          if (!unused) throw new InvalidClientMetadataError('Client capacity reached. All registrations have active grants or authorization in progress.');
+          db.prepare('DELETE FROM oauth_clients WHERE id=?').run(unused.id);
         }
         // SDK registration returns the original secret once. The token endpoint
         // normalizes supplied secrets to this representation before SDK auth.
         const metadata = { ...client, ...(client.client_secret ? { client_secret: credentialHash(client.client_secret) } : {}) };
-        db.prepare('INSERT INTO oauth_clients(id,metadata,resource,created_at) VALUES(?,?,?,?)')
-          .run(client.client_id, JSON.stringify(metadata), resource, now);
+        db.prepare('INSERT INTO oauth_clients(id,metadata,resource,created_at,authorization_until) VALUES(?,?,?,?,?)')
+          .run(client.client_id, JSON.stringify(metadata), resource, now, now + 300_000);
         return client;
+      });
+    },
+    protectAuthorization(clientId, resource, generation, now, ttl = 300_000) {
+      return atomic(() => {
+        const changed = db.prepare(`UPDATE oauth_clients SET authorization_until=max(authorization_until,?)
+          WHERE id=? AND resource=? AND generation=?`).run(now + ttl, clientId, resource, generation).changes;
+        if (!changed) throw new InvalidGrantError('Client authorization was revoked or registration expired. Start authorization again.');
       });
     },
     issue(clientId, resource, generation, pair, scopes, now) {
@@ -90,7 +109,7 @@ export function openOAuthStore(db) {
     },
     revokeClient(id) {
       return atomic(() => {
-        const changed = db.prepare('UPDATE oauth_clients SET generation=generation+1 WHERE id=?').run(id).changes;
+        const changed = db.prepare('UPDATE oauth_clients SET generation=generation+1,authorization_until=0 WHERE id=?').run(id).changes;
         const grants = db.prepare('DELETE FROM oauth_grants WHERE client_id=?').run(id).changes;
         return { client_id: id, revoked: changed > 0, revoked_grants: grants };
       });

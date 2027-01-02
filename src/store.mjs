@@ -1,8 +1,9 @@
 import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHmac } from 'node:crypto';
 import { openOAuthStore } from './oauth.mjs';
+import { describeCleanup } from './cleanup.mjs';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMPACT_PREVIEW_CHARS = 400;
@@ -534,18 +535,7 @@ export function openStore(dbPath) {
     const topics = projectId === undefined ? db.prepare('SELECT project_id,id FROM topics').all()
       : topicId === undefined ? db.prepare('SELECT project_id,id FROM topics WHERE project_id=?').all(projectId)
       : [{ project_id: projectId, id: topicId }];
-    const projects = projectId === undefined ? db.prepare('SELECT count(*) AS n FROM projects').get().n : 1;
-    const result = {
-      operation: topicId !== undefined ? 'topic clear' : projectId !== undefined ? 'project clear' : 'delete-all-projects',
-      database_path: dbPath === ':memory:' ? dbPath : resolve(dbPath), dry_run: dryRun,
-      ...(projectId === undefined ? {} : { project_id: projectId }), ...(topicId === undefined ? {} : { topic_id: topicId }),
-      affected: { projects, topics: topics.length },
-      deleted: { projects: projectId === undefined ? projects : 0, topics: projectId === undefined ? topics.length : 0,
-        messages: db.prepare('SELECT count(*) AS n FROM messages' + where).get(...args).n,
-        checkpoints: db.prepare('SELECT count(*) AS n FROM checkpoints' + where).get(...args).n },
-      retained: ['database schema', 'OAuth authorization', 'system configuration', 'GitHub archives', 'message ID sequence',
-        ...(projectId === undefined ? [] : ['project/topic metadata and GitHub bindings', 'other projects/topics'])],
-    };
+    const result = describeCleanup(db, dbPath, projectId, topicId, dryRun);
     if (!dryRun) {
       if (projectId === undefined) db.exec('DELETE FROM projects');
       else {

@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { openStore } from '../src/store.mjs';
 import { createAgoraServer } from '../src/http.mjs';
@@ -113,4 +114,35 @@ test('clear CLI validates exact confirmations, previews targets, supports all sc
   assert.equal(all.status, 0, all.stderr);
   assert.equal(JSON.parse(all.stdout).deleted.projects, 2);
   assert.equal(s.oauth.listClients().length, 1);
+});
+
+test('cleanup rejects missing or invalid databases and previews old schemas without initializing or migrating them', () => {
+  const dir = testDirectory('clear-readonly-'), file = join(dir, 'old.sqlite');
+  let s;
+  try {
+    const missing = join(dir, 'wrong', 'missing.sqlite');
+    const cli = (path, args) => spawnSync(process.execPath, ['src/cli.mjs', ...args, '--db', path], { encoding: 'utf8' });
+    for (const args of [['delete-all-projects', '--dry-run'], ['delete-all-projects', '--confirm', 'DELETE-ALL']]) {
+      assert.notEqual(cli(missing, args).status, 0);
+      assert.equal(existsSync(missing), false);
+      assert.equal(existsSync(join(dir, 'wrong')), false);
+    }
+    const invalid = join(dir, 'invalid.sqlite');
+    writeFileSync(invalid, 'not an SQLite database');
+    assert.notEqual(cli(invalid, ['delete-all-projects', '--dry-run']).status, 0);
+    assert.equal(readFileSync(invalid, 'utf8'), 'not an SQLite database');
+    s = seed(file);
+    s.db.exec('DROP TABLE oauth_grants; DROP TABLE oauth_clients; DROP TABLE topic_resets');
+    s.close(); s = undefined;
+    const before = readFileSync(file);
+    const preview = cli(file, ['project', 'clear', 'one', '--dry-run']);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.deepEqual(JSON.parse(preview.stdout).deleted, { projects: 0, topics: 0, messages: 2, checkpoints: 2 });
+    assert.deepEqual(readFileSync(file), before);
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
+      assert.ok(!tables.includes('oauth_clients') && !tables.includes('topic_resets'));
+    } finally { db.close(); }
+  } finally { s?.close(); rmSync(dir, { recursive: true, force: true }); }
 });

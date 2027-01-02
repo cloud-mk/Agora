@@ -22,10 +22,11 @@ async function client(base, method = 'none') {
   } });
   return { metadata, clientInformation, resource: base + '/mcp' };
 }
-async function code(base, options) {
+async function code(base, options, beforeConsent) {
   const started = await startAuthorization(base, { ...options, redirectUrl: base + '/callback', scope: 'agora' });
   const html = await (await fetch(started.authorizationUrl)).text();
   const request = html.match(/name="request" value="([^"]+)"/)[1];
+  await beforeConsent?.();
   const response = await fetch(base + '/consent', { method: 'POST', redirect: 'manual', headers: { Origin: base },
     body: new URLSearchParams({ request, password }) });
   assert.equal(response.status, 303);
@@ -111,6 +112,46 @@ test('opening a pre-OAuth schema preserves discussion data and cursor keys acros
       s.close(); s = undefined;
     }
   } finally { s?.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('registration capacity recycles abandoned clients while protecting active grants and live authorization leases', () => {
+  const s = openStore(':memory:');
+  try {
+    const now = Date.now(), later = now + 86_400_000, resource = 'https://example.org/mcp';
+    const id = n => 'client-' + String(n).padStart(3, '0');
+    for (let i = 0; i < 512; i++) s.oauth.registerClient({ client_id: id(i) }, resource, now);
+    assert.throws(() => s.oauth.registerClient({ client_id: 'too-soon' }, resource, now), /authorization in progress/);
+    s.oauth.issue(id(0), resource, 0, { access_token: 'active-a', refresh_token: 'active-r' }, ['agora'], now);
+    s.oauth.protectAuthorization(id(1), resource, 0, later);
+    s.oauth.registerClient({ client_id: 'next-day' }, resource, later);
+    assert.ok(s.oauth.getClient(id(0), resource));
+    assert.ok(s.oauth.getClient(id(1), resource));
+    assert.equal(s.oauth.getClient(id(2), resource), undefined);
+    assert.equal(s.oauth.listClients(later).length, 512);
+    s.oauth.revokeClient(id(0));
+    s.oauth.registerClient({ client_id: 'after-revoke' }, resource, later);
+    assert.equal(s.oauth.getClient(id(0), resource), undefined);
+    assert.ok(s.oauth.getClient(id(1), resource));
+    assert.throws(() => s.oauth.protectAuthorization(id(1), resource, 7, later), /revoked/);
+  } finally { s.close(); }
+});
+
+test('consent near its deadline protects the newly issued authorization code during capacity recycling', async t => {
+  const s = openStore(':memory:');
+  let now = Date.now();
+  const server = createAgoraServer(s, { tokens: [password], now: () => now });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); s.close(); });
+  const base = 'http://127.0.0.1:' + server.address().port, resource = base + '/mcp';
+  const options = await client(base);
+  for (let i = 0; i < 511; i++) s.oauth.registerClient({ client_id: 'registered-' + i }, resource, now);
+  now += 86_400_000;
+  const pending = await code(base, options, () => { now += 299_000; });
+  now += 60_000;
+  s.oauth.registerClient({ client_id: 'after-consent' }, resource, now);
+  assert.ok(s.oauth.getClient(options.clientInformation.client_id, resource));
+  const token = await exchangeAuthorization(base, pending);
+  assert.equal(await ping(base, token.access_token), 200);
 });
 
 test('real CLI process restarts preserve OAuth; CLI revoke is immediate and snapshot restore cannot revive grants', async t => {

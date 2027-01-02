@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { backupDatabase, restoreDatabase, verifyIntegrity } from './backup.mjs';
 import { createAgoraServer } from './http.mjs';
 import { openStore } from './store.mjs';
+import { previewCleanup, requireCleanupDatabase } from './cleanup.mjs';
 
 function parseFlags(args) {
   const positional = [];
@@ -196,7 +197,13 @@ function main() {
     }
     const expected = all ? 'DELETE-ALL' : positional.join('/');
     if (!flags['dry-run'] && flags.confirm !== expected) throw new Error(`Safety check failed. Pass --confirm ${expected}, or preview with --dry-run. No data deleted.`);
-    const store = openStore(getDbPath(flags));
+    const dbPath = getDbPath(flags);
+    if (flags['dry-run']) {
+      console.log(JSON.stringify(previewCleanup(dbPath, all ? undefined : positional[0], cmd === 'topic' ? positional[1] : undefined), null, 2));
+      return;
+    }
+    requireCleanupDatabase(dbPath);
+    const store = openStore(dbPath);
     try {
       const dryRun = flags['dry-run'] === true;
       console.log(JSON.stringify(all ? store.deleteAllProjects(dryRun) : cmd === 'topic'
