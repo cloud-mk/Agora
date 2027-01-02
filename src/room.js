@@ -161,6 +161,15 @@ async function openTopic(id) {
     page = await request(url + '/catch-up?coverage=' + encodeURIComponent(page.coverage));
     summary += page.latest_checkpoint.summary_md;
   }
+  const saved = drafts.get(url);
+  let staleReply = false;
+  if (saved?.reply && !page.messages.some(m => m.id === saved.reply)) {
+    const original = await request(url + '/messages?ids=' + saved.reply);
+    if (original.missing_ids.includes(saved.reply)) {
+      saved.reply = null;
+      staleReply = true;
+    }
+  }
   topic = info;
   checkpointId = latestCheckpointId;
   path = url;
@@ -186,6 +195,7 @@ async function openTopic(id) {
   for (const item of $('topics').children) item.setAttribute('aria-current', String(item.dataset.id === id));
   append(page);
   say('result', $('compose').hidden ? '议题已关闭，仅可阅读。' : !last ? '还没有发言。' : '');
+  if (staleReply) say('result', '原回复对象已不存在，已取消回复；正文草稿保留。');
 }
 
 async function openProject(id, selectedTopic) {
