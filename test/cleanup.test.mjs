@@ -14,6 +14,7 @@ function seed(file = ':memory:') {
   const s = openStore(file);
   for (const pid of ['one', 'other']) {
     s.createProject({ id: pid, name: pid, description: 'Preserved description', github_repo: 'example/' + pid });
+    s.configureArchive({ github_repo: 'example/' + pid });
     for (const tid of ['a', 'b']) {
       s.createTopic({ project_id: pid, id: tid, title: tid, context: 'Preserved context' });
       const room = { project_id: pid, topic_id: tid };

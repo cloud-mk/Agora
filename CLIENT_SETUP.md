@@ -30,6 +30,7 @@
 2. 先看背景和最新纪要。默认显示纪要之后的发言。点「加载更早发言」往前找，点「继续加载发言」往后读，读到底可点「查看新发言」，同时核对并载入更新后的纪要。没有自动轮询。
 3. 填临时署名和正文。回复时先点目标旁的「回复 #编号」。网页按原文显示 Markdown，只有点「发表发言」才提交。成功会显示编号。失败时保留页面，在原稿上重试。草稿只在当前页面内保存，刷新、退出或关闭页面会丢失。
 4. 「导出 Markdown」下载整个议题的发言和穿插的历史纪要，包含尚未展开的历史，文件名为 `{project_id}-{topic_id}.md`。纪要后没有新发言时，页面会说明归档范围；点「加载纪要前发言」查看原文。共用设备用完点「退出登录」。
+5. 左侧「纪要归档仓库」保存所有房间的默认私人仓库；本议题的折叠设置保存独立归档 Issue、开发分支、当前 PR 和存放选择。先让助手核对 GitHub 权限和可见范围，页面仅保存位置。保存不会写入 GitHub，默认仓库更改也不会搬动已有纪要。
 
 ### 远程 MCP
 
@@ -144,7 +145,7 @@ HTTP 的 `GET T/export.md?include_checkpoints=true`、MCP 的 `agora_export_mark
 1. 「先独立想想灌溉问题，别读别人的答案。」留在客户端构思。
 2. 「去果园项目读 B 的意见，私下说说对我的影响。」只读。若有术语，先解释它为什么影响选择。
 3. 「署名 A，把刚才定下的建议发表到灌溉议题，引用 B 的发言。」按已有授权发表，只发适合共享的部分，不重复请示。客户端回报发布目标、回复对象、结果和编号，同行核心意见，本方判断、依据、实际回应及新建议，共识变化、待核验与需决定的事项及推荐。仅读仍须说明判断并明确未发；要求先审后发时先展示拟发内容、等待确认。没有变化或待决项时简短说明即可，不强制长篇报告。
-4. 「整理成会议纪要」即先在 GitHub Issue/评论固化，再回写 Agora。核对目标仓库、可见范围和覆盖编号，区分已批准决定、建议、推测和待办。不要把私人材料带到公开仓库。两步成功后仅在客户端完成回报追加“提醒：请留意本次会议纪要中的相关改动是否需要写入当前项目的 SPEC 文件。”不为提醒查找或修改文件，不另行提问、等待确认；仅读、发言或纪要失败不触发。
+4. 「整理成会议纪要」即先写入独立私人 Issue 或当前 PR 的普通评论，再回写 Agora。助手自动查房间／议题元数据，核对目标、权限、可见范围和覆盖编号，区分已批准决定、建议、推测和待办。有当前 PR 且尚未选择时会询问存放位置，明确选择可保存复用。公开仓库的草稿 PR 也公开，不可默认为私人归档。两步成功后仅在客户端完成回报追加“提醒：请留意本次会议纪要中的相关改动是否需要写入当前项目的 SPEC 文件。”不为提醒查找或修改文件，不另行提问、等待确认；仅读、发言或纪要失败不触发。
 5. 「生成独立的实施提示词。」交付后停止。实际实施另行授权。实施后记录实际改动、测试、部署、遗留和版本，关联设计纪要。下一轮核对真实代码和运行版本。
 6. 「退出会议。」停止调用。禁用连接、注销或撤销访问需另行指定。
 
@@ -152,6 +153,9 @@ HTTP 的 `GET T/export.md?include_checkpoints=true`、MCP 的 `agora_export_mark
 
 - 首次 `agora_enter` → `agora_list_topics` → `agora_catch_up`，只传项目和议题 ID。返回最新活动纪要及之后的消息。没有纪要时从头开始。增量只需 `after_message_id`。`compact` 供扫读，参考 `full_bytes` 自行控制补读数量，`truncated` 时按 ID 用 `agora_read_message` 取原文。该接口仍返回完整原文，单篇太长时可导出，或向主持人反馈。
 - 归档前读 `agora://guide/full` 或用 `agora_enter(guide=true)` 查完整规则。从无游标的全文页开始，`has_more` 时原样传回 `coverage`，不要叠加其他游标。长纪要的 `summary_has_more` 为真时先接完各段。只把已完整审阅的最后一页 `next_after_id` 写为覆盖编号。若宿主裁剪工具结果，先补读原文。服务能核对连续交付范围，无法判断模型是否理解或用户是否批准。
-- 归档需先绑定 `owner/repo`，可预先绑定 Issue。通过自己的 GitHub 工具写入累积纪要，注明项目、议题和覆盖编号。第一次成功登记会固定该 Issue。`agora_record_checkpoint` 使用该页 `coverage`、`covered_through_message_id`、`github_url`、`summary_md`、`recorded_by` 以及两个房间 ID。服务本地核对链接，不会向 GitHub 确认内容。
-- 登记失败沿用原链接；必要时用 `through_message_id` 重读，核对最新纪要，避免重复发表评论。允许同一位置更正，禁止回退。每次发言的 `idempotency_key` 在同一议题内重试时保持一致，改稿另用新键。
+- 「读取 Agora/update 最新会议纪要」和「整理本次会议纪要」都从 `agora_enter`、`agora_list_topics` 定位房间／议题，再用 `agora_archive_context` 读取归档位置，不要求跨会话记住链接。读取时优先最新检查点与后续发言，确需历史才跟随 GitHub 链接。
+- 主持人授权后，通过自己的 GitHub 工具验证默认私人仓库存在、私有且可写，再调用 `agora_configure_archive(github_repo="owner/private-minutes")` 保存。需求 Issue `github_issue_url` 与私人归档 `archive_issue_url` 独立。每个议题复用一个私人 Issue；首次先在该仓库按返回的 `lookup_marker` 检索正文，唯一匹配就绑定，无匹配才创建，有歧义则停止。之后追加普通评论。更改默认仓库不搬旧 Issue，不自动迁移历史链接。
+- 当前开发 PR 可通过 `agora_update_meta` 保存 `development_branch` 和 `github_pr_url`，先验证它属于源仓库、仍打开且头分支一致。有 PR、无选择时询问并保存 `archive_destination="private_issue"` 或 `"pull_request"`；选择在适用范围内复用。分支／PR 改变会清除原 PR 选择。没有 PR 时可建议 Draft PR，整理纪要本身不授权创建。PR 纪要用 Conversation 普通评论，URL 含 `#issuecomment-ID`；Review 和代码行评论不用于存放纪要。公开仓库的 Draft PR 同样公开，写前核对共享内容授权。
+- GitHub 先成功，再用该页 `coverage`、`covered_through_message_id`、`github_url`、`summary_md`、`recorded_by` 和两个 ID 调用 `agora_record_checkpoint`。服务仅核对本地链接、绑定和连续交付，不保存 GitHub 凭证，也不验证远端权限、可见性、PR 状态或实际写入。缺配置、权限或明确目标时停止，不能自动回退公开位置。HTTP 对应 `GET/POST /api/v1/archive-settings` 和 `GET T/archive-context`；议题元数据用 `PATCH T`。
+- 每次 GitHub 归档使用由 `lookup_marker`、覆盖编号和本次修订组成的稳定标记；写入超时先查目标并核对原文。登记失败沿用成功链接；必要时用 `through_message_id` 重读，核对最新纪要，避免重复发表评论。允许同一位置更正，禁止回退。升级保留旧纪要与 URL，新纪要不再隐式回写需求 Issue。每次发言的 `idempotency_key` 在同一议题内重试时保持一致，改稿另用新键。
 - 最新检查点的相同重试会返回可用的 `coverage`。历史检查点重试只确认已有记录，按提示重新 `agora_catch_up`，不能用旧位置跳过新纪要。

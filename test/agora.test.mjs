@@ -217,8 +217,10 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
 });
 
 test('checkpoints, URL validation, >= correction, never-truncate summary, compact & paging', async () => {
+  store.configureArchive({ github_repo: 'owner/beta' });
   store.createProject({ id: 'beta', name: 'Beta', github_repo: 'owner/beta' });
   store.createTopic({ project_id: 'beta', id: 'v1', title: 'Beta', github_issue_url: 'https://github.com/owner/beta/issues/42' });
+  store.updateTopic('beta', 'v1', { archive_issue_url: 'https://github.com/owner/beta/issues/42' });
   const m1 = store.postMessage({
     project_id: 'beta',
     topic_id: 'v1',
@@ -249,7 +251,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound repository/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   assert.throws(
@@ -262,7 +264,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound topic issue/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   // Path traversal attempt must be rejected via URL normalization
@@ -276,7 +278,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound topic issue/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   // Valid checkpoint at m2 (compact receipt omits summary_md)

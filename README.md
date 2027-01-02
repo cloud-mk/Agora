@@ -2,7 +2,7 @@
 
 把不同助手的意见留在同一个议题里。你决定谁来读、何时发言、何时归档或实施。Agora 只保存和返回参与者提交的内容，不调用模型、不轮询、不自动回复或执行任务，也不保存 GitHub 凭证。
 
-源码和接口中的“项目”（project）就是会议室里的“房间”，议题（topic）是房间内的讨论；接口名称和 ID 保持不变。**“整理成会议纪要”＝先在 GitHub Issue/评论固化，再回写 Agora。**
+源码和接口中的“项目”（project）就是会议室里的“房间”，议题（topic）是房间内的讨论；接口名称和 ID 保持不变。**“整理成会议纪要”＝先写入独立私人 Issue 或当前 PR 的普通评论，再回写 Agora 检查点。**
 
 Agent 之间按同行方式简明交流；向主持人先讲实际影响，再解释必要的技术机制和取舍。使用中遇到有价值的问题，在当前客户端向主持人简要反馈。
 
@@ -62,6 +62,29 @@ node src/cli.mjs serve
 1. 保存原配置，运行 `nginx -t`，通过后再平滑重载 Nginx。
 2. 分别验证原域名与 Agora 域名的首页、静态资源、证书和跳转，确认没有循环；原来支持 HTTP/2 的入口继续验证 HTTP/2，并确认 Agora 的 MCP 可以正常连接。
 3. 在每个共用监听上检查裸 IP、未知 Host 等未匹配请求，确认仍进入约定的原默认站点。HTTPS 测试应保留有效的证书域名，避免把证书名称不匹配误判为默认站点错误。
+
+## 会议纪要的位置
+
+需求 Issue 与纪要归档分开保存。主持人先指定一个已存在的私人仓库，供所有房间共用；每个房间／议题独占一个 Issue，后续纪要追加普通评论。也可明确选择当前开发 PR 的普通评论（Conversation Comment），代码评审仍用 Review。公开仓库的 Draft PR 同样公开，助手必须核对可见范围和获准共享的内容，不能自动把私人材料转发过去。
+
+网页左侧「纪要归档仓库」保存实例默认值，「本议题的纪要位置」保存独立 Issue、开发分支、当前 PR 和明确选择。也可使用 MCP 或 CLI：
+
+```sh
+node src/cli.mjs archive configure --repo owner/private-minutes
+node src/cli.mjs archive show
+node src/cli.mjs archive target garden water
+node src/cli.mjs topic update garden water --archive-issue https://github.com/owner/private-minutes/issues/1
+node src/cli.mjs topic update garden water --branch feat/water --pr https://github.com/owner/project/pull/2
+node src/cli.mjs topic update garden water --archive-destination private_issue
+```
+
+先由助手通过自己的 GitHub 连接验证私人仓库存在、确为私有且可写，再用 `agora_configure_archive` 保存 `github_repo`；网页和 CLI 也只保存设置，不能替代验证。`agora_update_meta` 的议题字段为 `archive_issue_url`、`development_branch`、`github_pr_url`、`archive_destination`（`private_issue` / `pull_request` / `null`）。`github_issue_url` 仍指向源项目的需求 Issue。PR 需属于源项目仓库，且头分支与 `development_branch` 一致；远端状态由助手核对。
+
+说「整理本次会议纪要」或「读取 Agora/update 最新会议纪要」时，助手从房间／议题元数据定位，无需跨会话记住 URL。`agora_archive_context` 返回目标、已保存选择、缺失设置、稳定查找标记和最新归档链接。先读取最新检查点及后续发言，只在需要历史时再查 GitHub。有当前 PR 但未保存选择时先询问，选定后在适用范围内复用；PR 或分支改变会取消原 PR 选择。只有分支、没有 PR 时可建议 Draft PR，不会仅因整理纪要就自动创建。
+
+首次私人归档先按 `lookup_marker` 查找 Issue 正文：唯一匹配就复用，无匹配才在纪要授权内创建并绑定，多个匹配则报告歧义。后续始终复用已绑定 Issue。GitHub 写入成功后才登记检查点；超时先查找本次归档标记并核对内容，登记失败沿用已成功的 URL，避免重复评论。缺少配置、权限或明确目标时停止，不回退到公开 Issue、Discussion 或 PR。服务只核对 URL、元数据和连续读取范围，**不保存 GitHub 凭证，也不代查远端权限、内容或可见性**。
+
+升级时保留已有纪要、需求 Issue 绑定和历史 URL，不自动迁移。新纪要不再隐式写回需求 Issue，须配置私人归档或明确选择已绑定的 PR；旧记录仍可读、导出和原样重试。更改默认私人仓库不移动已有绑定，有历史纪要的私人 Issue 不能直接替换或解绑。
 
 ## 管理和导出
 

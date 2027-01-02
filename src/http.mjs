@@ -172,6 +172,11 @@ async function route(store, req, { pathname, searchParams: q }) {
   const post = method === 'POST';
   const run = (action, input) => execute(store, action, input);
   if (get && pathname === '/api/v1/guide') return run('enter', { guide: true });
+  if (pathname === '/api/v1/archive-settings') {
+    if (get) return { github_repo: store.getArchiveRepository(), verification_required: true };
+    if (post || method === 'PATCH') return run('configure_archive', await readJsonBody(req));
+    throw new AgoraError('NOT_FOUND', 'Unknown archive settings operation.', 404);
+  }
   const match = /^\/api\/v1\/projects(?:\/([^/]+)(?:\/(topics)(?:\/([^/]+)(?:\/([^/]+))?)?)?)?$/.exec(pathname);
   if (!match) throw new AgoraError('NOT_FOUND', 'Unknown route.', 404);
   const [, project_id, topics, topic_id, leaf] = match;
@@ -193,6 +198,7 @@ async function route(store, req, { pathname, searchParams: q }) {
   } else if (post && ['messages', 'checkpoints'].includes(leaf)) {
     return run(leaf === 'messages' ? 'post' : 'record_checkpoint', { ...scope, ...body });
   } else if (get) {
+    if (leaf === 'archive-context') return run('archive_context', scope);
     const number = k => parseIntParam(q.get(k), k);
     const common = {
       ...scope, mode: q.get('mode') ?? undefined, limit: number('limit'),

@@ -13,9 +13,9 @@ function signedIn(on) {
   $('logout').hidden = $('room').hidden = !on;
 }
 
-async function request(url, data) {
+async function request(url, data, method = 'POST') {
   const response = await fetch(url, data === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
   });
   const value = await response.json();
   if (!response.ok) {
@@ -181,6 +181,11 @@ async function openTopic(id) {
   $('export').href = path + '/export.md?include_checkpoints=true';
   say('title', info.title);
   say('context', info.context);
+  say('sourceIssue', info.github_issue_url ? '关联需求 Issue：' + info.github_issue_url : '本议题未关联需求 Issue。');
+  $('archiveIssue').value = info.archive_issue_url ?? '';
+  $('developmentBranch').value = info.development_branch ?? '';
+  $('currentPr').value = info.github_pr_url ?? '';
+  $('archiveDestination').value = info.archive_destination ?? '';
   $('minutes').hidden = !checkpoint;
   say('summary', summary);
   $('source').hidden = !checkpoint?.github_url.startsWith('https://github.com/');
@@ -220,8 +225,9 @@ async function openProject(id, selectedTopic) {
 }
 
 async function enter(selectedProject, selectedTopic, entry) {
-  const { projects } = entry ?? await request(base);
+  const { projects, archive_repository } = entry ?? await request(base);
   signedIn(true);
+  $('archiveRepo').value = archive_repository ?? '';
   $('project').replaceChildren(...projects.map(p => new Option(p.name + ' · ' + p.id, p.id)));
   $('project').hidden = $('newTopic').hidden = !projects.length;
   if (projects.length) {
@@ -255,6 +261,24 @@ bind('logout', async () => {
 bind('refresh', next);
 bind('more', next);
 bind('older', earlier);
+bind('archiveSettings', async () => {
+  await request('/api/v1/archive-settings', { github_repo: $('archiveRepo').value.trim() || null });
+  say('notice', '已保存默认归档仓库，已有纪要位置保持不变。归档前仍需核对 GitHub 权限。');
+});
+bind('archiveBinding', async () => {
+  const fields = {
+    archive_issue_url: $('archiveIssue').value.trim() || null,
+    development_branch: $('developmentBranch').value.trim() || null,
+    github_pr_url: $('currentPr').value.trim() || null,
+    archive_destination: $('archiveDestination').value || null,
+  };
+  // Send changed fields only, so a branch edit can invalidate a stale PR choice.
+  const changed = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== topic[key]));
+  if (!Object.keys(changed).length) return say('result', '纪要位置没有变化。');
+  await request(path, changed, 'PATCH');
+  await openTopic(topic.id);
+  say('result', '已保存本议题的纪要位置；尚未归档。');
+});
 bind('compose', async () => {
   const item = draft();
   const content = {

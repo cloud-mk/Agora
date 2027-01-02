@@ -25,6 +25,7 @@ function setup(t, file = ':memory:') {
   t.after(() => store.close());
   store.createProject({ id: room.project_id, name: '果园', description: '不自动灌溉' });
   store.createTopic({ project_id: room.project_id, id: room.topic_id, title: '土壤' });
+  store.configureArchive({ github_repo: 'example/orchard' });
   return store;
 }
 
@@ -122,8 +123,9 @@ test('only consecutive full deliveries can advance minutes, including after a re
     assert.equal(s.catchUp({ ...room, mode: 'compact' }).coverage, undefined);
     assert.equal(s.catchUp({ ...room, after_message_id: one }).coverage, undefined);
     const cp = { ...archive, coverage: page.coverage, covered_through_message_id: two };
-    assert.throws(() => s.recordCheckpoint(cp), /bound repository/);
+    assert.throws(() => s.recordCheckpoint(cp), { code: 'ARCHIVE_NOT_CONFIGURED' });
     s.updateProject('orchard', { github_repo: 'example/orchard' });
+    s.configureArchive({ github_repo: 'example/orchard' });
     assert.throws(() => s.recordCheckpoint(cp), /consecutive/);
     const next = s.catchUp({ ...room, coverage: page.coverage });
     cp.coverage = next.coverage;
@@ -400,6 +402,7 @@ test('opt-in timeline export preserves minutes, corrections and pagination acros
     rmSync(dir, { recursive: true, force: true });
   });
   s.createProject({ id: 'orchard', name: '果园', github_repo: 'example/orchard' });
+  s.configureArchive({ github_repo: 'example/orchard' });
   s.createTopic({ project_id: 'orchard', id: 'soil', title: '土壤' });
   s.createTopic({ project_id: 'orchard', id: 'other', title: 'Other' });
   const ids = [];

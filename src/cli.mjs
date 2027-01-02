@@ -62,6 +62,9 @@ Usage:
   node src/cli.mjs verify <db-or-backup>
   node src/cli.mjs oauth list
   node src/cli.mjs oauth revoke <client_id>
+  node src/cli.mjs archive show
+  node src/cli.mjs archive configure --repo <private-owner/repo|null>
+  node src/cli.mjs archive target <project_id> <topic_id>
   node src/cli.mjs project list
   node src/cli.mjs project create <id> --name <name> [--description <md>] [--repo <owner/repo>]
   node src/cli.mjs project update <id> [--name <name>] [--description <md>] [--repo <owner/repo>] [--status active|archived]
@@ -69,6 +72,7 @@ Usage:
   node src/cli.mjs topic list <project_id>
   node src/cli.mjs topic create <project_id> <topic_id> --title <title> [--context <md>] [--issue <url>]
   node src/cli.mjs topic update <project_id> <topic_id> [--title <title>] [--context <md>] [--issue <url>] [--status open|closed]
+    Archive flags for topic create/update: --archive-issue <url|null> --pr <url|null> --branch <name|null> --archive-destination private_issue|pull_request|null
   node src/cli.mjs topic delete <project_id> <topic_id> --confirm <project_id>/<topic_id>
   node src/cli.mjs topic clear <project_id> <topic_id> [--dry-run | --confirm <project_id>/<topic_id>]
   node src/cli.mjs project clear <project_id> [--dry-run | --confirm <project_id>]
@@ -132,6 +136,20 @@ function main() {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    return;
+  }
+
+  if (cmd === 'archive') {
+    const { positional, flags } = parseFlags(rest);
+    if (!((sub === 'show' && positional.length === 0) || (sub === 'configure' && positional.length === 0 && typeof flags.repo === 'string') ||
+          (sub === 'target' && positional.length === 2))) throw new Error('Usage: archive show | archive configure --repo <private-owner/repo|null> | archive target <project> <topic>');
+    const store = openStore(getDbPath(flags));
+    try {
+      const result = sub === 'show' ? { github_repo: store.getArchiveRepository(), verification_required: true }
+        : sub === 'configure' ? store.configureArchive({ github_repo: flags.repo === 'null' ? null : flags.repo })
+          : store.archiveContext({ project_id: positional[0], topic_id: positional[1] });
+      console.log(JSON.stringify(result, null, 2));
+    } finally { store.close(); }
     return;
   }
 
@@ -274,6 +292,10 @@ function main() {
           title: flags.title,
           context: flags.context || '',
           github_issue_url: flags.issue || null,
+          archive_issue_url: flags['archive-issue'] === 'null' ? null : flags['archive-issue'],
+          github_pr_url: flags.pr === 'null' ? null : flags.pr,
+          development_branch: flags.branch === 'null' ? null : flags.branch,
+          archive_destination: flags['archive-destination'] === 'null' ? null : flags['archive-destination'],
         });
         console.log(JSON.stringify(topic, null, 2));
       } else if (sub === 'update') {
@@ -283,6 +305,10 @@ function main() {
           title: flags.title,
           context: flags.context,
           github_issue_url: flags.issue === 'null' ? null : flags.issue,
+          archive_issue_url: flags['archive-issue'] === 'null' ? null : flags['archive-issue'],
+          github_pr_url: flags.pr === 'null' ? null : flags.pr,
+          development_branch: flags.branch === 'null' ? null : flags.branch,
+          archive_destination: flags['archive-destination'] === 'null' ? null : flags['archive-destination'],
           status: flags.status,
         });
         console.log(JSON.stringify(topic, null, 2));

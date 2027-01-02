@@ -41,11 +41,35 @@
       <p id="description" class="raw"></p>
       <div class="row"><h2>议题</h2><button class="link" id="newTopic">新建议题</button></div>
       <nav id="topics" aria-label="议题列表"></nav>
+      <details class="settings">
+        <summary>纪要归档仓库</summary>
+        <p>所有房间共用的默认私人仓库。先确认仓库已存在、为私有且助手有写入权限。这里仅保存位置，不会创建仓库或搬动旧纪要。</p>
+        <form id="archiveSettings">
+          <label>私人仓库<input id="archiveRepo" placeholder="owner/private-minutes" autocomplete="off"></label>
+          <button class="secondary">保存归档仓库</button>
+        </form>
+      </details>
     </aside>
     <div id="empty" class="card"></div>
     <section id="discussion" hidden>
       <div class="row"><h1 id="title"></h1><a id="export">导出 Markdown</a></div>
       <p id="context" class="raw"></p>
+      <details class="settings" id="topicArchive">
+        <summary>本议题的纪要位置</summary>
+        <p id="sourceIssue"></p>
+        <p>先让助手核对 GitHub 权限及 PR 所属分支。公开仓库的草稿 PR 也公开，私人内容请存入私人 Issue。保存后不会立即归档。</p>
+        <form id="archiveBinding">
+          <label>私人归档 Issue<input id="archiveIssue" type="url" placeholder="https://github.com/owner/private-minutes/issues/1" autocomplete="off"></label>
+          <label>开发分支<input id="developmentBranch" placeholder="feat/update" autocomplete="off"></label>
+          <label>当前 PR<input id="currentPr" type="url" placeholder="https://github.com/owner/project/pull/11" autocomplete="off"></label>
+          <label>纪要存放位置<select id="archiveDestination">
+            <option value="">默认私人 Issue；有 PR 时先询问</option>
+            <option value="private_issue">私人 Issue</option>
+            <option value="pull_request">当前 PR 的普通评论</option>
+          </select></label>
+          <button class="secondary">保存本议题位置</button>
+        </form>
+      </details>
       <details id="minutes" open hidden>
         <summary>最新纪要</summary>
         <div class="raw" id="summary"></div>
