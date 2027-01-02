@@ -13,9 +13,9 @@ function signedIn(on) {
   $('logout').hidden = $('room').hidden = !on;
 }
 
-async function request(url, data) {
+async function request(url, data, method = 'POST') {
   const response = await fetch(url, data === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
   });
   const value = await response.json();
   if (!response.ok) {
@@ -23,7 +23,9 @@ async function request(url, data) {
       $('dialog').close();
       signedIn(false);
     }
-    throw new Error(value.message || value.error || '连接失败，请重试。');
+    const error = new Error(value.message || value.error || '连接失败，请重试。');
+    error.code = value.error;
+    throw error;
   }
   return value;
 }
@@ -99,6 +101,7 @@ function append(page) {
   if (page.messages.length) {
     first ??= page.messages[0].id;
     $('messages').append(...page.messages.map(message));
+    $('history').hidden = true;
   }
   last = page.next_after_id;
   $('more').hidden = !page.has_more;
@@ -106,7 +109,14 @@ function append(page) {
 }
 
 async function loadNewMessages() {
-  const page = await request(path + '/messages?after_message_id=' + last);
+  let page;
+  try { page = await request(path + '/messages?after_message_id=' + last); }
+  catch (error) {
+    if (error.code !== 'READ_POSITION_RESET') throw error;
+    draft().reply = null;
+    await openTopic(topic.id);
+    return { reset: true };
+  }
   const minutesChanged = page.latest_checkpoint_id !== checkpointId;
   if (minutesChanged) await openTopic(topic.id);
   else append(page);
@@ -114,20 +124,30 @@ async function loadNewMessages() {
 }
 
 async function next() {
-  const { page, minutesChanged } = await loadNewMessages();
-  if (minutesChanged) say('result', '纪要已更新，已重新载入。');
+  const { page, minutesChanged, reset } = await loadNewMessages();
+  if (reset) say('result', '本议题已清空，已重新载入；未发送的正文保留，旧回复对象已取消。');
+  else if (minutesChanged) say('result', '纪要已更新，已重新载入。');
   else if (!page.messages.length) say('result', '已读到最新发言。');
 }
 
 async function earlier() {
-  // There may be no messages after the checkpoint. In that case include the checkpoint message itself.
-  const anchor = first ?? covered;
-  const tail = first ? [] : (await request(path + '/messages?ids=' + anchor)).messages;
-  const page = await request(path + '/messages?before_message_id=' + anchor);
-  const rows = [...page.messages, ...tail];
-  $('messages').prepend(...rows.map(message));
-  first = rows[0]?.id ?? first;
-  $('older').hidden = !page.has_older;
+  try {
+    // Include the checkpoint message itself when there are no newer messages.
+    const anchor = first ?? covered;
+    const tail = first ? [] : (await request(path + '/messages?ids=' + anchor)).messages;
+    const page = await request(path + '/messages?before_message_id=' + anchor);
+    const rows = [...page.messages, ...tail];
+    $('messages').prepend(...rows.map(message));
+    if (rows.length) $('history').hidden = true;
+    first = rows[0]?.id ?? first;
+    $('older').hidden = !page.has_older;
+    if (first) say('older', '加载更早发言（< #' + first + '）');
+  } catch (error) {
+    if (error.code !== 'READ_POSITION_RESET') throw error;
+    draft().reply = null;
+    await openTopic(topic.id);
+    say('result', '本议题已清空，已重新载入；未发送的正文保留，旧回复对象已取消。');
+  }
 }
 
 async function openTopic(id) {
@@ -141,6 +161,15 @@ async function openTopic(id) {
     page = await request(url + '/catch-up?coverage=' + encodeURIComponent(page.coverage));
     summary += page.latest_checkpoint.summary_md;
   }
+  const saved = drafts.get(url);
+  let staleReply = false;
+  if (saved?.reply && !page.messages.some(m => m.id === saved.reply)) {
+    const original = await request(url + '/messages?ids=' + saved.reply);
+    if (original.missing_ids.includes(saved.reply)) {
+      saved.reply = null;
+      staleReply = true;
+    }
+  }
   topic = info;
   checkpointId = latestCheckpointId;
   path = url;
@@ -149,20 +178,29 @@ async function openTopic(id) {
   $('empty').hidden = true;
   $('discussion').hidden = false;
   $('compose').hidden = info.status !== 'open' || project.status !== 'active';
-  $('export').href = path + '/export.md';
+  $('export').href = path + '/export.md?include_checkpoints=true';
   say('title', info.title);
   say('context', info.context);
+  say('sourceIssue', info.github_issue_url ? '关联需求 Issue：' + info.github_issue_url : '本议题未关联需求 Issue。');
+  $('archiveIssue').value = info.archive_issue_url ?? '';
+  $('developmentBranch').value = info.development_branch ?? '';
+  $('currentPr').value = info.github_pr_url ?? '';
+  $('archiveDestination').value = info.archive_destination ?? '';
   $('minutes').hidden = !checkpoint;
   say('summary', summary);
   $('source').hidden = !checkpoint?.github_url.startsWith('https://github.com/');
   if (!$('source').hidden) $('source').href = checkpoint.github_url;
   $('messages').replaceChildren();
   $('older').hidden = !covered;
+  say('older', covered ? '加载纪要前发言（≤ #' + covered + '）' : '加载更早发言');
+  $('history').hidden = !(covered && !page.messages.length && !page.has_more);
+  say('history', covered ? '截至 #' + covered + ' 的发言已归档至纪要，点击「加载纪要前发言」可展开原文。' : '');
   $('body').value = draft().body;
   reply(draft().reply);
   for (const item of $('topics').children) item.setAttribute('aria-current', String(item.dataset.id === id));
   append(page);
   say('result', $('compose').hidden ? '议题已关闭，仅可阅读。' : !last ? '还没有发言。' : '');
+  if (staleReply) say('result', '原回复对象已不存在，已取消回复；正文草稿保留。');
 }
 
 async function openProject(id, selectedTopic) {
@@ -187,8 +225,9 @@ async function openProject(id, selectedTopic) {
 }
 
 async function enter(selectedProject, selectedTopic, entry) {
-  const { projects } = entry ?? await request(base);
+  const { projects, archive_repository } = entry ?? await request(base);
   signedIn(true);
+  $('archiveRepo').value = archive_repository ?? '';
   $('project').replaceChildren(...projects.map(p => new Option(p.name + ' · ' + p.id, p.id)));
   $('project').hidden = $('newTopic').hidden = !projects.length;
   if (projects.length) {
@@ -222,6 +261,24 @@ bind('logout', async () => {
 bind('refresh', next);
 bind('more', next);
 bind('older', earlier);
+bind('archiveSettings', async () => {
+  await request('/api/v1/archive-settings', { github_repo: $('archiveRepo').value.trim() || null });
+  say('notice', '已保存默认归档仓库，已有纪要位置保持不变。归档前仍需核对 GitHub 权限。');
+});
+bind('archiveBinding', async () => {
+  const fields = {
+    archive_issue_url: $('archiveIssue').value.trim() || null,
+    development_branch: $('developmentBranch').value.trim() || null,
+    github_pr_url: $('currentPr').value.trim() || null,
+    archive_destination: $('archiveDestination').value || null,
+  };
+  // Send changed fields only, so a branch edit can invalidate a stale PR choice.
+  const changed = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== topic[key]));
+  if (!Object.keys(changed).length) return say('result', '纪要位置没有变化。');
+  await request(path, changed, 'PATCH');
+  await openTopic(topic.id);
+  say('result', '已保存本议题的纪要位置；尚未归档。');
+});
 bind('compose', async () => {
   const item = draft();
   const content = {
@@ -234,14 +291,23 @@ bind('compose', async () => {
     item.key = crypto.randomUUID();
     item.signature = signature;
   }
-  const result = await request(path + '/messages', { ...content, idempotency_key: item.key });
+  let result;
+  try { result = await request(path + '/messages', { ...content, idempotency_key: item.key }); }
+  catch (error) {
+    if (error.code === 'INVALID_REPLY_TARGET' && item.reply) {
+      reply(null);
+      error.message = '原回复对象已不存在，本次未发表；已取消回复，正文草稿保留，请检查后重试。';
+    }
+    throw error;
+  }
   drafts.delete(path);
   $('body').value = '';
   reply(null);
   const receipt = (result.deduplicated ? '已确认原发言 #' : '已发表 #') + result.message.id;
   say('result', receipt);
-  const { page, minutesChanged } = await loadNewMessages();
-  if (minutesChanged) say('result', receipt + ' · 纪要已更新。');
+  const { page, minutesChanged, reset } = await loadNewMessages();
+  if (reset) say('result', receipt + ' · 议题清空后已重新载入。');
+  else if (minutesChanged) say('result', receipt + ' · 纪要已更新。');
   else if (page.has_more) $('result').append(' · 仍有发言未加载，请继续加载。');
 });
 

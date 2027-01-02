@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { credentialHash } from './oauth.mjs';
 import {
   InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
@@ -25,7 +26,7 @@ export function siteOrigin(raw) {
   return new URL(raw).origin;
 }
 
-// No timers or user database. Each process owns bounded, short-lived grants.
+// Bounded process-local state for consent, codes, browser sessions and failures.
 function temporary(now, max = 512) {
   const entries = new Map();
   function get(key) {
@@ -61,15 +62,16 @@ function consent(id, grant, failed = false) {
     </form></main></html>`;
 }
 
-export function access({ tokens = [], now = Date.now } = {}, origin) {
+export function access({ tokens = [], now = Date.now, oauth } = {}, origin) {
+  if (!oauth) throw new Error('OAuth requires the Agora SQLite store.');
   const passwords = tokens.map(t => t.trim()).filter(Boolean);
   const hashes = passwords.map(digest);
   if (!hashes.length) throw new Error('Configure AGORA_TOKEN, AGORA_TOKENS or AGORA_TOKEN_FILE.');
   // Keep issued credentials distinguishable without reserving any existing password.
   let accessPrefix = 'agora_at_';
   while (passwords.some(value => value.startsWith(accessPrefix))) accessPrefix += '_';
-  const clients = temporary(now), pending = temporary(now), codes = temporary(now);
-  const sessions = temporary(now), accessTokens = temporary(now), refreshTokens = temporary(now);
+  const pending = temporary(now), codes = temporary(now);
+  const sessions = temporary(now);
   const failures = temporary(now);
   const resource = origin + '/mcp';
   const cookieName = origin.startsWith('https:') ? '__Host-agora' : 'agora';
@@ -77,14 +79,11 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
   const cookieId = req => req.headers.cookie?.split(/;\s*/).find(s => s.startsWith(cookieName + '='))?.slice(cookieName.length + 1);
 
   function password(req, value) {
+    const supplied = digest(typeof value === 'string' ? value : '');
+    if (hashes.some(h => timingSafeEqual(h, supplied))) return 200;
     const ip = req.socket.remoteAddress;
     const count = failures.get(ip) ?? 0;
     if (count >= 10) return 429;
-    const supplied = digest(typeof value === 'string' ? value : '');
-    if (hashes.some(h => timingSafeEqual(h, supplied))) {
-      failures.remove(ip);
-      return 200;
-    }
     failures.set(ip, count + 1, minute);
     return 401;
   }
@@ -98,16 +97,12 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
     if (target && target.href !== resource) throw new InvalidTargetError('Use the Agora MCP URL.');
     if (scopes.some(s => s && s !== 'agora' && s !== 'offline_access')) throw new InvalidScopeError('Unsupported scope.');
   }
-  function issue(clientId, scopes) {
-    const access_token = accessPrefix + random(), refresh_token = random();
-    accessTokens.set(access_token, clientId, 60 * minute);
-    refreshTokens.set(refresh_token, { clientId, scopes, access_token }, 30 * day);
-    return { access_token, refresh_token, token_type: 'Bearer', expires_in: 3600, scope: scopes.join(' ') };
-  }
+  const pair = () => ({ access_token: accessPrefix + random(), refresh_token: random() });
+  const receipt = (issued, scopes) => ({ ...issued, token_type: 'Bearer', expires_in: 3600, scope: scopes.join(' ') });
 
   const provider = {
     clientsStore: {
-      getClient: id => clients.get(id),
+      getClient: id => oauth.getClient(id, resource),
       registerClient(client) {
         const redirects = client.redirect_uris;
         if (!redirects.length || redirects.length > 10 || redirects.some(u => !validUrl(u) || u.length > 2048)) {
@@ -115,8 +110,7 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
         }
         const method = client.token_endpoint_auth_method ?? 'client_secret_post';
         if (!['none', 'client_secret_post'].includes(method)) throw new InvalidClientMetadataError('Unsupported client authentication.');
-        clients.set(client.client_id, client, 30 * day);
-        return client;
+        return oauth.registerClient(client, resource, now());
       },
     },
     authorize(client, params, res) {
@@ -124,8 +118,9 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
       if (!validUrl(params.redirectUri) || !/^[\w-]{43}$/.test(params.codeChallenge)) {
         throw new InvalidRequestError('Use a valid callback and S256 challenge.');
       }
+      oauth.protectAuthorization(client.client_id, resource, client.generation, now());
       const id = random();
-      const grant = { ...params, clientId: client.client_id, name: client.client_name || 'MCP client' };
+      const grant = { ...params, clientId: client.client_id, generation: client.generation, name: client.client_name || 'MCP client' };
       pending.set(id, grant, 5 * minute);
       res.type('html').send(consent(id, grant));
     },
@@ -137,17 +132,16 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
       const grant = grantFor(client, code);
       checkTarget(target);
       if (grant.redirectUri !== redirect) throw new InvalidGrantError('Callback mismatch.');
+      const issued = pair(), scopes = grant.scopes.length ? grant.scopes : ['agora'];
+      oauth.issue(client.client_id, resource, grant.generation, issued, scopes, now());
       codes.remove(code);
-      return issue(client.client_id, grant.scopes.length ? grant.scopes : ['agora']);
+      return receipt(issued, scopes);
     },
     exchangeRefreshToken(client, token, scopes, target) {
-      const grant = refreshTokens.get(token);
-      if (!grant || grant.clientId !== client.client_id) throw new InvalidGrantError('Refresh token expired or already used.');
       checkTarget(target, scopes);
-      if (scopes?.some(s => !grant.scopes.includes(s))) throw new InvalidScopeError('Scope cannot be expanded.');
-      refreshTokens.remove(token);
-      accessTokens.remove(grant.access_token);
-      return issue(client.client_id, scopes ?? grant.scopes);
+      const issued = pair();
+      const granted = oauth.rotate(client.client_id, resource, token, issued, scopes, now());
+      return receipt(issued, granted);
     },
   };
 
@@ -165,6 +159,7 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
       const status = password(req, req.body.password);
       if (status === 429) return res.status(429).send('尝试过多，请一分钟后再试。');
       if (status !== 200) return res.status(status).type('html').send(consent(id, grant, true));
+      oauth.protectAuthorization(grant.clientId, resource, grant.generation, now(), 2 * minute);
       const code = random();
       codes.set(code, grant, 2 * minute);
       callback.searchParams.set('code', code);
@@ -174,6 +169,9 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
   });
 
   app.use('/token', express.urlencoded({ extended: false, inflate: false }), (req, res, next) => {
+    // This is the only client-secret-authenticated endpoint. Store a hash, and
+    // let the SDK compare the same representation without retaining raw secrets.
+    if (typeof req.body?.client_secret === 'string') req.body.client_secret = credentialHash(req.body.client_secret);
     if (req.body?.grant_type === 'authorization_code' && !/^[A-Za-z0-9._~-]{43,128}$/.test(req.body.code_verifier ?? '')) {
       return res.status(400).json({ error: 'invalid_grant', error_description: 'Invalid PKCE verifier.' });
     }
@@ -183,6 +181,7 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
     provider, issuerUrl: new URL(origin), resourceServerUrl: new URL(resource),
     scopesSupported: ['agora', 'offline_access'], resourceName: 'Agora',
     serviceDocumentationUrl: new URL('/llms.txt', origin),
+    clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
   }));
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
@@ -210,7 +209,8 @@ export function access({ tokens = [], now = Date.now } = {}, origin) {
       }
       const value = /^Bearer +([^\s]+)$/i.exec(header ?? '')?.[1];
       if (!value) return 401;
-      if (value.startsWith(accessPrefix)) return path === '/mcp' && accessTokens.get(value) ? 200 : 401;
+      const issuedShape = /^agora_at_+[A-Za-z0-9_-]{43}$/.test(value) && !hashes.some(h => timingSafeEqual(h, digest(value)));
+      if (value.startsWith(accessPrefix) || issuedShape) return path === '/mcp' && oauth.hasAccess(value, resource, now()) ? 200 : 401;
       return password(req, value);
     },
   };

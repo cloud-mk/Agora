@@ -100,15 +100,21 @@ test('SDK OAuth discovery, registration, consent, PKCE, one-use codes, rotation,
   assert.equal(session.status, 200);
   const cookie = session.headers.get('set-cookie').split(';')[0];
   for (let i = 0; i < 10; i++) assert.equal(await ping(prefixedPassword + '-wrong'), 401);
-  assert.equal(await ping(prefixedPassword), 429, 'wrong static passwords still consume the retry allowance');
-  assert.equal((await login()).status, 429);
+  assert.equal(await ping(prefixedPassword + '-wrong'), 429, 'wrong static passwords still consume the retry allowance');
+  assert.equal(await ping(prefixedPassword), 200, 'correct static passwords remain usable');
+  assert.equal((await login()).status, 200);
+  assert.equal(await ping(prefixedPassword + '-wrong'), 429, 'successful login does not clear the shared failure bucket');
   assert.equal((await fetch(base + projects, { headers: { Cookie: cookie } })).status, 200);
   const refreshed = await refresh(next.refresh_token);
   assert.equal(await ping(refreshed.access_token), 200);
   now += 61_000;
   assert.equal(await ping(prefixedPassword), 200);
   now += 31 * 86400_000;
-  await assert.rejects(refresh(refreshed.refresh_token));
+  const afterThirtyDays = await refresh(refreshed.refresh_token);
+  now += 180 * 86400_000 - 1;
+  const sliding = await refresh(afterThirtyDays.refresh_token);
+  now += 180 * 86400_000;
+  await assert.rejects(refresh(sliding.refresh_token));
 });
 
 test('REST and browser session share data, pagination, strict validation, idempotency and logout', async t => {

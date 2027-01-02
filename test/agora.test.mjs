@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { Readable, PassThrough } from 'node:stream';
 import { bridge } from '../src/agora-bridge.mjs';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { afterEach, beforeEach, test } from 'node:test';
+import { testDirectory } from './helpers/temp.mjs';
+import { beforeEach, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { backupDatabase, restoreDatabase } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
@@ -35,20 +35,25 @@ async function mcpCall(method, params, id = 1, token = TOKEN_A) {
   return { status: res.status, json, data };
 }
 
-beforeEach(async () => {
-  workDir = mkdtempSync(join(tmpdir(), 'agora-test-'));
-  dbPath = join(workDir, 'data', 'agora.sqlite');
-  store = openStore(dbPath);
-  server = createAgoraServer(store, { tokens: [TOKEN_A, TOKEN_B] });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const addr = server.address();
+beforeEach(async t => {
+  const fixtureDir = testDirectory('agora-test-');
+  const fixtureDb = join(fixtureDir, 'data', 'agora.sqlite');
+  const fixtureStore = openStore(fixtureDb);
+  const fixtureServer = createAgoraServer(fixtureStore, { tokens: [TOKEN_A, TOKEN_B] });
+  // Capture each fixture in its own test context. Nested tests can replace the
+  // convenience globals, but must never replace their parent's cleanup target.
+  t.after(async () => {
+    await new Promise(resolve => fixtureServer.close(resolve));
+    fixtureStore.close();
+    if (existsSync(fixtureDir)) rmSync(fixtureDir, { recursive: true, force: true });
+  });
+  workDir = fixtureDir;
+  dbPath = fixtureDb;
+  store = fixtureStore;
+  server = fixtureServer;
+  await new Promise(resolve => fixtureServer.listen(0, '127.0.0.1', resolve));
+  const addr = fixtureServer.address();
   baseUrl = `http://127.0.0.1:${addr.port}`;
-});
-
-afterEach(async () => {
-  if (server) await new Promise((resolve) => server.close(resolve));
-  if (store) store.close();
-  if (workDir && existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
 });
 
 test('auth, healthz, token rotation, and HTTP DELETE block', async () => {
@@ -212,8 +217,10 @@ test('multi-project composite PK isolation, greenfield flow, and idempotency', a
 });
 
 test('checkpoints, URL validation, >= correction, never-truncate summary, compact & paging', async () => {
+  store.configureArchive({ github_repo: 'owner/beta' });
   store.createProject({ id: 'beta', name: 'Beta', github_repo: 'owner/beta' });
   store.createTopic({ project_id: 'beta', id: 'v1', title: 'Beta', github_issue_url: 'https://github.com/owner/beta/issues/42' });
+  store.updateTopic('beta', 'v1', { archive_issue_url: 'https://github.com/owner/beta/issues/42' });
   const m1 = store.postMessage({
     project_id: 'beta',
     topic_id: 'v1',
@@ -244,7 +251,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound repository/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   assert.throws(
@@ -257,7 +264,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound topic issue/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   // Path traversal attempt must be rejected via URL normalization
@@ -271,7 +278,7 @@ test('checkpoints, URL validation, >= correction, never-truncate summary, compac
         summary_md: 'Summary',
         recorded_by: 'A',
       }),
-    /GITHUB_URL_MISMATCH|bound topic issue/,
+    { code: 'GITHUB_URL_MISMATCH' },
   );
 
   // Valid checkpoint at m2 (compact receipt omits summary_md)
@@ -437,4 +444,66 @@ test('exportMarkdown full exports all >200 messages without silent truncation', 
   assert.equal(limitedRes.status, 200);
   assert.equal(limitedRes.headers.get('x-agora-has-more'), 'true');
   assert.ok(Number(limitedRes.headers.get('x-agora-next-after-id')) > 0);
+});
+
+test('MCP and REST export every page without duplicate or missing messages', async () => {
+  store.createProject({ id: 'paging', name: 'Paging' });
+  for (const id of ['target', 'noise']) store.createTopic({ project_id: 'paging', id, title: id });
+  const room = { project_id: 'paging', topic_id: 'target' };
+  const expected = [];
+  for (let i = 0; i < 137; i++) {
+    expected.push(store.postMessage({ ...room, author_name: 'A', body_md: `原文 ${i} 🌿` }).message.id);
+    if (i % 3 === 0) store.postMessage({ ...room, topic_id: 'noise', author_name: 'B', body_md: 'other topic' });
+  }
+  for (const transport of ['mcp', 'rest']) {
+    const seen = [];
+    let cursor;
+    for (let page = 0; page < 10; page++) {
+      const args = { ...room, mode: cursor === undefined ? 'full' : 'range', limit: 29,
+        ...(cursor === undefined ? {} : { after_message_id: cursor }) };
+      let result;
+      if (transport === 'mcp') {
+        const response = await mcpCall('tools/call', { name: 'agora_export_markdown', arguments: args });
+        assert.equal(response.status, 200);
+        assert.equal(response.json.result.content.length, 1);
+        assert.equal(response.json.result.structuredContent, undefined);
+        assert.ok(response.data, response.json.result.content[0].text);
+        result = response.data;
+      } else {
+        const { project_id, topic_id, ...params } = args;
+        const response = await fetch(`${baseUrl}/api/v1/projects/${project_id}/topics/${topic_id}/export.md?${new URLSearchParams(params)}`,
+          { headers: { Authorization: `Bearer ${TOKEN_A}` } });
+        assert.equal(response.status, 200);
+        result = { markdown: await response.text(), has_more: response.headers.get('x-agora-has-more') === 'true',
+          next_after_id: Number(response.headers.get('x-agora-next-after-id')) };
+      }
+      const ids = [...result.markdown.matchAll(/^## #(\d+) \|/gm)].map(m => Number(m[1]));
+      seen.push(...ids);
+      assert.ok(ids.length > 0);
+      if (!result.has_more) break;
+      assert.equal(result.next_after_id, ids.at(-1));
+      assert.ok(cursor === undefined || result.next_after_id > cursor);
+      cursor = result.next_after_id;
+    }
+    assert.deepEqual(seen, expected, transport);
+  }
+  assert.throws(() => store.exportMarkdown({ ...room, mode: 'full', after_message_id: expected[0] }), /range mode/);
+});
+
+test('repository conflict errors identify all bound topics without changing bindings', async () => {
+  store.createProject({ id: 'bindings', name: 'Bindings', github_repo: 'example/orchard' });
+  for (const [id, n] of [['water', 12], ['soil', 13]]) {
+    store.createTopic({ project_id: 'bindings', id, title: id, github_issue_url: `https://github.com/example/orchard/issues/${n}` });
+  }
+  for (const github_repo of ['other/repo', null]) {
+    const response = await fetch(`${baseUrl}/api/v1/projects/bindings`, { method: 'PATCH',
+      headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ github_repo }) });
+    assert.equal(response.status, 409);
+    const error = await response.json();
+    assert.equal(error.error, 'CONFLICT');
+    assert.match(error.message, /bindings\/soil: https:\/\/github.com\/example\/orchard\/issues\/13/);
+    assert.match(error.message, /bindings\/water: https:\/\/github.com\/example\/orchard\/issues\/12/);
+    assert.equal(store.getProject('bindings').github_repo, 'example/orchard');
+  }
+  assert.equal(store.updateProject('bindings', { github_repo: 'EXAMPLE/ORCHARD' }).github_repo, 'EXAMPLE/ORCHARD');
 });

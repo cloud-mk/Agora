@@ -2,14 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { testDirectory } from './helpers/temp.mjs';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { backupDatabase, restoreDatabase, verifyIntegrity } from '../src/backup.mjs';
 import { createAgoraServer } from '../src/http.mjs';
 import { openStore } from '../src/store.mjs';
+import { HOST_REPORT, MINUTES_REMINDER } from '../src/protocol.mjs';
 
 const room = { project_id: 'orchard', topic_id: 'soil' };
 const post = { ...room, author_name: 'A', body_md: '保留原文  \r\n\n[来源](https://example.org) 🌿' };
@@ -23,6 +25,7 @@ function setup(t, file = ':memory:') {
   t.after(() => store.close());
   store.createProject({ id: room.project_id, name: '果园', description: '不自动灌溉' });
   store.createTopic({ project_id: room.project_id, id: room.topic_id, title: '土壤' });
+  store.configureArchive({ github_repo: 'example/orchard' });
   return store;
 }
 
@@ -58,6 +61,16 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     const defaultRules = JSON.parse(defaultEntry.content[0].text).rules.join('\n');
     assert.match(defaultRules, /latest_checkpoint_id/);
     assert.match(defaultRules, /full_bytes/);
+    assert.match(defaultRules, /agora_archive_context/);
+    assert.ok(!defaultRules.includes('discover existing open PRs'), 'detailed archival rules stay out of default entry');
+    assert.ok(Buffer.byteLength(defaultRules, 'utf8') < 4000, 'default entry remains compact');
+    assert.ok(!defaultRules.includes(MINUTES_REMINDER), 'archival details stay in the opt-in guide');
+    assert.ok(guide.contents[0].text.includes(MINUTES_REMINDER));
+    assert.match(guide.contents[0].text, /writable=true/);
+    assert.match(guide.contents[0].text, /state=all/);
+    assert.match(guide.contents[0].text, /never blindly take the last comment/);
+    assert.match(guide.contents[0].text, /ordinary comments for the current lookup_marker/);
+    assert.match(tools.find(x => x.name === 'agora_catch_up').description, /before_message_id/);
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });
       assert.ok(!r.isError, r.content[0].text);
@@ -69,6 +82,8 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
   const b = await joinRoom('B', tokens[1]);
   assert.equal((await a('enter', {})).projects[0].description, undefined);
   const first = await a('post', { ...post, idempotency_key: 'first' });
+  assert.equal(first.next, HOST_REPORT);
+  assert.ok(!first.next.includes(MINUTES_REMINDER));
   const read = await b('catch_up', room);
   assert.equal(read.messages[0].body_md, post.body_md);
   await b('read_message', { ...room, message_ids: [first.message.id] });
@@ -84,13 +99,21 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
   const bad = await fetch(path + '/messages', { headers, method: 'POST', body: JSON.stringify(post) });
   assert.equal(bad.status, 400);
   assert.equal(store.listTopics('orchard')[0].total_message_count, 2);
+  const guideResponse = await fetch(base + '/api/v1/guide', { headers });
+  const guideRules = (await guideResponse.json()).rules;
+  assert.ok(guideRules.includes(HOST_REPORT));
+  assert.ok(guideRules.some(rule => rule.includes(MINUTES_REMINDER)));
+  const restPost = await fetch(path + '/messages', { headers, method: 'POST', body: JSON.stringify({
+    author_name: 'B', body_md: 'REST report', idempotency_key: 'report-parity',
+  }) });
+  assert.equal((await restPost.json()).next, HOST_REPORT);
   const file = await fetch(path + '/export.md?mode=range&before_message_id=' + second.message.id, { headers });
   const md = await file.text();
   assert.ok(md.includes(post.body_md) && !md.includes('试一块'));
 });
 
 test('only consecutive full deliveries can advance minutes, including after a restart and late arrivals', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'agora-'));
+  const dir = testDirectory();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'room.sqlite');
   const s = openStore(file);
@@ -106,8 +129,9 @@ test('only consecutive full deliveries can advance minutes, including after a re
     assert.equal(s.catchUp({ ...room, mode: 'compact' }).coverage, undefined);
     assert.equal(s.catchUp({ ...room, after_message_id: one }).coverage, undefined);
     const cp = { ...archive, coverage: page.coverage, covered_through_message_id: two };
-    assert.throws(() => s.recordCheckpoint(cp), /bound repository/);
+    assert.throws(() => s.recordCheckpoint(cp), { code: 'ARCHIVE_NOT_CONFIGURED' });
     s.updateProject('orchard', { github_repo: 'example/orchard' });
+    s.configureArchive({ github_repo: 'example/orchard' });
     assert.throws(() => s.recordCheckpoint(cp), /consecutive/);
     const next = s.catchUp({ ...room, coverage: page.coverage });
     cp.coverage = next.coverage;
@@ -370,4 +394,82 @@ test('coverage continuation with a repeated summary advances and preserves full-
       coverage: last.coverage, summary_md: '两条后续发言均已完整交付' });
     assert.equal(receipt.covered_through_message_id, ids[2]);
   }
+});
+
+test('opt-in timeline export preserves minutes, corrections and pagination across MCP, browser and CLI', async t => {
+  const dir = testDirectory('timeline-');
+  const file = join(dir, 'agora.sqlite');
+  const s = openStore(file);
+  let server, client;
+  t.after(async () => {
+    await client?.close();
+    if (server) await new Promise(resolve => server.close(resolve));
+    s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  s.createProject({ id: 'orchard', name: '果园', github_repo: 'example/orchard' });
+  s.configureArchive({ github_repo: 'example/orchard' });
+  s.createTopic({ project_id: 'orchard', id: 'soil', title: '土壤' });
+  s.createTopic({ project_id: 'orchard', id: 'other', title: 'Other' });
+  const ids = [];
+  const checkpoints = [];
+  function minutes(summary_md) {
+    checkpoints.push(s.recordCheckpoint({ ...archive, summary_md, covered_through_message_id: ids.at(-1),
+      coverage: s.catchUp(room).coverage }));
+  }
+  for (let i = 0; i < 5; i++) {
+    ids.push(s.postMessage({ ...post, body_md: '原文-' + i }).message.id);
+    s.postMessage({ ...post, topic_id: 'other', body_md: '不应串入' });
+    if (i === 1) { minutes('第一轮纪要'); minutes('第一轮修订'); }
+    if (i === 3) minutes('第二轮纪要');
+  }
+  const before = s.catchUp(room);
+  const raw = s.exportMarkdown(room).markdown;
+  const timeline = s.exportMarkdown({ ...room, include_checkpoints: true }).markdown;
+  assert.ok(!raw.includes('轮纪要'));
+  let position = -1;
+  for (const text of ['原文-0', '原文-1', '第一轮纪要', '第一轮修订', '原文-2', '原文-3', '第二轮纪要', '原文-4']) {
+    const next = timeline.indexOf(text);
+    assert.ok(next > position, text);
+    position = next;
+  }
+  assert.ok(!timeline.includes('不应串入'));
+  const seenMessages = [], seenMinutes = [];
+  let after_message_id;
+  do {
+    const page = s.exportMarkdown({ ...room, include_checkpoints: true, mode: 'range', after_message_id, limit: 2 });
+    seenMessages.push(...[...page.markdown.matchAll(/^## #(\d+) \|/gm)].map(m => +m[1]));
+    seenMinutes.push(...[...page.markdown.matchAll(/^## 会议纪要 #(\d+) \|/gm)].map(m => +m[1]));
+    if (!page.has_more) break;
+    assert.ok(after_message_id === undefined || page.next_after_id > after_message_id);
+    after_message_id = page.next_after_id;
+  } while (seenMessages.length <= 5);
+  assert.deepEqual(seenMessages, ids);
+  assert.deepEqual(seenMinutes, checkpoints.map(c => c.id));
+  assert.equal(s.exportMarkdown({ ...room, mode: 'single', message_id: ids[0] }).markdown, '原文-0');
+  assert.throws(() => s.exportMarkdown({ ...room, mode: 'single', message_id: ids[0], include_checkpoints: true }), /full\/range/);
+
+  server = createAgoraServer(s, { tokens: ['Timeline123'] });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const login = await fetch(base + '/login', { method: 'POST', headers: { Origin: base, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'Timeline123' }) });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const url = base + '/api/v1/projects/orchard/topics/soil/export.md';
+  const response = await fetch(url + '?include_checkpoints=true', { headers: { Cookie: cookie } });
+  assert.equal(response.headers.get('content-disposition'), 'attachment; filename="orchard-soil.md"');
+  assert.equal(await response.text(), timeline);
+  assert.equal((await fetch(url + '?include_checkpoints=1', { headers: { Cookie: cookie } })).status, 400);
+  assert.equal((await fetch(url)).status, 401);
+  client = new Client({ name: 'timeline', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(new URL(base + '/mcp'), {
+    requestInit: { headers: { Authorization: 'Bearer Timeline123' } },
+  }));
+  const result = await client.callTool({ name: 'agora_export_markdown', arguments: { ...room, include_checkpoints: true } });
+  assert.equal(JSON.parse(result.content[0].text).markdown, timeline);
+  const args = ['src/cli.mjs', 'export', 'orchard', 'soil', '--db', file];
+  assert.equal(execFileSync(process.execPath, args, { encoding: 'utf8' }), raw);
+  assert.equal(execFileSync(process.execPath, [...args, '--include-checkpoints'], { encoding: 'utf8' }), timeline);
+  assert.deepEqual(s.catchUp(room), before, 'export does not change default catch-up, minutes or read coverage');
 });

@@ -19,7 +19,7 @@ ${ROOM_TERMINOLOGY}
 - POST /api/v1/projects/{project}/topics/{topic}/messages with JSON author_name, body_md, optional reply_to_ids and stable idempotency_key.
 - Private guide: ${origin}/api/v1/guide
 - Browser: ${origin}/ — sign in, select project and topic. Only submit on request.
-Never put passwords in URLs or messages. Report the result and message ID to the host. No execution.
+Never put passwords in URLs or messages. Follow the private guide for your independent judgment, posting authorization and client report. No execution.
 `;
 }
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -77,6 +77,12 @@ function parseIntParam(raw, label) {
   return n;
 }
 
+function parseBooleanParam(raw, label) {
+  if (raw === null) return undefined;
+  if (!['true', 'false'].includes(raw)) throw new AgoraError('INVALID_INPUT', label + ' must be true or false.');
+  return raw === 'true';
+}
+
 export function createAgoraServer(store, options = {}) {
   const configured = options.publicUrl && siteOrigin(options.publicUrl);
   if (!options.tokens?.some(t => t.trim())) throw new Error('Set a room password first.');
@@ -90,7 +96,7 @@ export function createAgoraServer(store, options = {}) {
       const { method, headers } = req;
       const url = new URL(req.url, 'http://127.0.0.1');
       const path = url.pathname;
-      auth ??= access(options, configured || 'http://127.0.0.1:' + req.socket.localPort);
+      auth ??= access({ ...options, oauth: store.oauth }, configured || 'http://127.0.0.1:' + req.socket.localPort);
       const { origin } = auth;
       res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
       if (method === 'GET' && files.has(path)) {
@@ -148,7 +154,7 @@ export function createAgoraServer(store, options = {}) {
           res.setHeader('X-Agora-Has-More', 'true');
           res.setHeader('X-Agora-Next-After-Id', String(data.next_after_id));
         }
-        res.setHeader('Content-Disposition', 'attachment; filename="agora.md"');
+        res.setHeader('Content-Disposition', `attachment; filename="${data.project_id}-${data.topic_id}.md"`);
         return sendText(res, 200, data.markdown, 'text/markdown; charset=utf-8');
       }
       return sendJson(res, method === 'POST' && !data.deduplicated && !data.checkpoint?.deduplicated ? 201 : 200, data);
@@ -166,6 +172,11 @@ async function route(store, req, { pathname, searchParams: q }) {
   const post = method === 'POST';
   const run = (action, input) => execute(store, action, input);
   if (get && pathname === '/api/v1/guide') return run('enter', { guide: true });
+  if (pathname === '/api/v1/archive-settings') {
+    if (get) return { github_repo: store.getArchiveRepository(), verification_required: true };
+    if (post || method === 'PATCH') return run('configure_archive', await readJsonBody(req));
+    throw new AgoraError('NOT_FOUND', 'Unknown archive settings operation.', 404);
+  }
   const match = /^\/api\/v1\/projects(?:\/([^/]+)(?:\/(topics)(?:\/([^/]+)(?:\/([^/]+))?)?)?)?$/.exec(pathname);
   if (!match) throw new AgoraError('NOT_FOUND', 'Unknown route.', 404);
   const [, project_id, topics, topic_id, leaf] = match;
@@ -187,13 +198,15 @@ async function route(store, req, { pathname, searchParams: q }) {
   } else if (post && ['messages', 'checkpoints'].includes(leaf)) {
     return run(leaf === 'messages' ? 'post' : 'record_checkpoint', { ...scope, ...body });
   } else if (get) {
+    if (leaf === 'archive-context') return run('archive_context', scope);
     const number = k => parseIntParam(q.get(k), k);
     const common = {
       ...scope, mode: q.get('mode') ?? undefined, limit: number('limit'),
       after_message_id: number('after_message_id') ?? number('after_id'),
       before_message_id: number('before_message_id') ?? number('before_id'),
     };
-    if (leaf === 'export.md') return run('export_markdown', { ...common, message_id: number('message_id') });
+    if (leaf === 'export.md') return run('export_markdown', { ...common, message_id: number('message_id'),
+      include_checkpoints: parseBooleanParam(q.get('include_checkpoints'), 'include_checkpoints') });
     if (leaf === 'messages' && q.has('ids')) {
       return run('read_message', { ...scope, message_ids: q.get('ids').split(',').map(Number) });
     }

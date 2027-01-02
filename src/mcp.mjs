@@ -2,7 +2,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE, ENTER_RULES, GUIDE } from './protocol.mjs';
+import { INITIALIZE_INSTRUCTIONS, PROTOCOL_NOTICE, ENTER_RULES, GUIDE, HOST_REPORT } from './protocol.mjs';
 import { AgoraError } from './store.mjs';
 
 const slug = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/);
@@ -14,6 +14,10 @@ const repo = text.nullable().optional();
 const optional = z.string().optional();
 const projectStatus = z.enum(['active', 'archived']).optional();
 const topicStatus = z.enum(['open', 'closed']).optional();
+const archiveFields = {
+  archive_issue_url: repo, github_pr_url: repo, development_branch: repo,
+  archive_destination: z.enum(['private_issue', 'pull_request']).nullable().optional(),
+};
 const receipt = ({ id, project_id, status }) => ({ id, project_id, status });
 
 function tool(description, fields, run, write = false) {
@@ -25,42 +29,49 @@ const actions = {
     project_id: slug.optional(), status: projectStatus, guide: z.boolean().optional(),
   }, (s, a) => ({
     protocol_notice: PROTOCOL_NOTICE, rules: a.guide ? GUIDE : ENTER_RULES,
+    archive_repository: s.getArchiveRepository(),
     projects: s.listProjects({ projectId: a.project_id, status: a.status ?? (a.project_id ? undefined : 'active') })
       .map(({ id, name, topic_count }) => ({ id, name, topic_count })),
   })),
   list_topics: tool('Find a topic and pending counts.', { project_id: slug, status: topicStatus },
     (s, a) => ({ topics: s.listTopics(a.project_id, a) })),
-  catch_up: tool('New session: omit cursors. Pass coverage for next full page, or after_message_id for deltas. Compact is preview only.', {
+  archive_context: tool('Locate minutes targets and writable status from persisted metadata. Read-only: check writable before writing GitHub; reports bindings, saved choice and v2/v1 markers. Read the full guide for PR discovery, REST list matching and history lookup. Never fall back publicly.', room,
+    (s, a) => s.archiveContext(a)),
+  configure_archive: tool('Set the instance default private archive repository once, only with user authorization. Verify that it exists, is private and writable through your GitHub tools first; Agora does not check GitHub or store credentials. Existing bound archives are preserved.', {
+    github_repo: text.nullable(),
+  }, (s, a) => ({ archive: s.configureArchive(a) }), true),
+  catch_up: tool('New session: omit cursors. Pass coverage for next full page, after_message_id for deltas, or before_message_id to read older originals. Compact is preview only. Form your own view and follow the enter rules for private reporting or authorized replies.', {
     ...room, ...bounds, through_message_id: id.optional(), coverage: text.optional(), mode: z.enum(['full', 'compact']).optional(),
     limit: id.max(100).optional(), byte_budget: id.optional(), include_summary: z.boolean().optional(),
   }, (s, a) => s.catchUp(a)),
   read_message: tool('Read 1–20 original messages.', { ...room, message_ids: z.array(id).min(1).max(20) },
     (s, a) => s.getMessagesByIds(a.project_id, a.topic_id, a.message_ids)),
-  post: tool('Publish only when explicitly asked. Reuse idempotency_key on retry. Report the result and message ID to the host.', {
+  post: tool('Publish within explicit user authorization; do not ask again for already approved posting. Reuse idempotency_key on retry. Follow the enter rules for the client report.', {
     ...room, author_name: text, body_md: text, client_hint: optional, reply_to_ids: z.array(id).max(100).optional(),
     idempotency_key: text.max(128).optional(),
-  }, (s, a) => ({ ...s.postMessage(a), next: 'Report the result and message ID to the host.' }), true),
+  }, (s, a) => ({ ...s.postMessage(a), next: HOST_REPORT }), true),
   create_project: tool('Create a project. github_repo is optional owner/repo.', {
     id: slug, name: text, description: optional, github_repo: repo,
   }, (s, a) => ({ project: receipt(s.createProject(a)) }), true),
-  create_topic: tool('Open a topic, optionally bind its GitHub Issue.', {
-    project_id: slug, id: slug, title: text, context: optional, github_issue_url: repo,
+  create_topic: tool('Open a topic. Source Issue, private archive Issue and current PR bindings are independent.', {
+    project_id: slug, id: slug, title: text, context: optional, github_issue_url: repo, ...archiveFields,
   }, (s, a) => ({ topic: receipt(s.createTopic(a)) }), true),
   update_meta: tool('Edit project, or specify topic_id to edit topic only.', {
     project_id: slug, topic_id: slug.optional(), name: optional, description: optional, github_repo: repo,
-    title: optional, context: optional, github_issue_url: repo,
+    title: optional, context: optional, github_issue_url: repo, ...archiveFields,
     status: z.enum(['active', 'archived', 'open', 'closed']).optional(),
   }, (s, { project_id, topic_id, ...fields }) => {
-    const allowed = topic_id ? ['title', 'context', 'github_issue_url', 'status'] : ['name', 'description', 'github_repo', 'status'];
+    const allowed = topic_id ? ['title', 'context', 'github_issue_url', 'status', ...Object.keys(archiveFields)] : ['name', 'description', 'github_repo', 'status'];
     if (Object.keys(fields).some(k => !allowed.includes(k))) throw new AgoraError('INVALID_INPUT', 'Do not mix project and topic edits.');
     return topic_id ? { topic: receipt(s.updateTopic(project_id, topic_id, fields)) }
       : { project: receipt(s.updateProject(project_id, fields)) };
   }, true),
-  record_checkpoint: tool('After GitHub archival only. Use full-page coverage and next_after_id. Retry with existing URL.', {
+  record_checkpoint: tool('After successful GitHub archival to a writable, selected archive target only. Use agora_archive_context first, full-page coverage and next_after_id. PR minutes require an ordinary Conversation Comment URL. Retry with the existing URL without posting duplicates.', {
     ...room, covered_through_message_id: id, coverage: text, github_url: text, summary_md: text, recorded_by: text,
   }, (s, a) => ({ checkpoint: s.recordCheckpoint(a) }), true),
-  export_markdown: tool('Markdown. Single by ID, range, or whole topic. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
+  export_markdown: tool('Markdown originals by default. include_checkpoints=true adds historical minutes after their covered messages in full/range exports. For paging use range with next_after_id as after_message_id. Prefer HTTP file for large topics.', {
     ...room, mode: z.enum(['single', 'range', 'full']).optional(), message_id: id.optional(), ...bounds, limit: id.max(1000).optional(),
+    include_checkpoints: z.boolean().optional(),
   }, (s, a) => s.exportMarkdown(a)),
 };
 
@@ -84,7 +95,7 @@ const tools = Object.entries(actions).map(([key, { description, schema, write }]
 });
 
 export async function handleMcp(store, req, res, payload) {
-  const server = new Server({ name: 'agora', version: '1.1.1' }, {
+  const server = new Server({ name: 'agora', version: '1.2.0' }, {
     capabilities: { tools: {}, resources: {} }, instructions: INITIALIZE_INSTRUCTIONS,
   });
   const uri = 'agora://guide/full';

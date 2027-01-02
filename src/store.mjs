@@ -1,7 +1,9 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
+import { openOAuthStore } from './oauth.mjs';
+import { describeCleanup } from './cleanup.mjs';
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMPACT_PREVIEW_CHARS = 400;
@@ -73,21 +75,29 @@ function validateGithubRepo(value) {
   return value.trim();
 }
 
-function githubIssue(value, project, binding = false) {
-  if (binding && (value == null || value === '')) return null;
+function githubTarget(value, { repository, kind, binding = false } = {}) {
   const fail = () => {
-    throw new AgoraError('GITHUB_URL_MISMATCH', 'Expected a GitHub Issue in the bound repository, matching the bound topic issue.');
+    throw new AgoraError('GITHUB_URL_MISMATCH', 'Expected a GitHub Issue or PR matching the bound repository and archive target.');
   };
-  if (!project.github_repo || typeof value !== 'string' ||
+  if (typeof value !== 'string' ||
       value.split('/').some(part => /^(?:\.|%2e){1,2}$/i.test(part))) fail();
   let url;
   try { url = new URL(value); } catch { fail(); }
   if (url.origin !== 'https://github.com' || url.username || url.password || url.search ||
       /[\\\s]/.test(value) || !/^https:\/\/github\.com\//i.test(value)) fail();
-  const parts = /^\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)\/?$/.exec(url.pathname);
-  if (!parts || parts[1].toLowerCase() !== project.github_repo.toLowerCase()) fail();
+  const parts = /^\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)\/(issues|pull)\/([1-9]\d*)\/?$/.exec(url.pathname);
+  if (!parts || parts[1].split('/').some(p => p === '.' || p === '..')) fail();
+  const type = parts[2] === 'issues' ? 'private_issue' : 'pull_request';
+  if ((repository && parts[1].toLowerCase() !== repository.toLowerCase()) || (kind && type !== kind)) fail();
   if (url.hash && (binding || !/^#issuecomment-[1-9]\d*$/.test(url.hash))) fail();
-  return 'https://github.com/' + parts[1].toLowerCase() + '/issues/' + parts[2] + url.hash;
+  const base = 'https://github.com/' + parts[1].toLowerCase() + '/' + parts[2] + '/' + parts[3];
+  return { url: base + url.hash, base, repository: parts[1].toLowerCase(), kind: type, comment: !!url.hash };
+}
+
+function githubIssue(value, project, binding = false) {
+  if (binding && (value == null || value === '')) return null;
+  if (!project.github_repo) throw new AgoraError('GITHUB_URL_MISMATCH', 'Expected an Issue in the bound repository.');
+  return githubTarget(value, { repository: project.github_repo, kind: 'private_issue', binding }).url;
 }
 
 function parseReplyToIds(raw) {
@@ -174,9 +184,10 @@ function writable(project, topic) {
 
 export function openStore(dbPath) {
   if (dbPath !== ':memory:') {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:' && process.platform !== 'win32') chmodSync(dbPath, 0o600);
   db.exec(`
     PRAGMA busy_timeout = 5000;
     PRAGMA journal_mode = WAL;
@@ -198,6 +209,11 @@ export function openStore(dbPath) {
       title TEXT NOT NULL,
       context TEXT NOT NULL DEFAULT '',
       github_issue_url TEXT,
+      archive_issue_url TEXT,
+      github_pr_url TEXT,
+      development_branch TEXT,
+      archive_destination TEXT,
+      archive_instance_id TEXT,
       status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -239,6 +255,13 @@ export function openStore(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_checkpoints_topic
       ON checkpoints(project_id, topic_id, id DESC);
 
+    CREATE TABLE IF NOT EXISTS topic_resets (
+      project_id TEXT NOT NULL, topic_id TEXT NOT NULL,
+      generation INTEGER NOT NULL, through_id INTEGER NOT NULL,
+      PRIMARY KEY(project_id, topic_id),
+      FOREIGN KEY(project_id, topic_id) REFERENCES topics(project_id, id) ON DELETE CASCADE
+    );
+
     -- Also protect existing databases where the original table had no composite message FK.
     CREATE TRIGGER IF NOT EXISTS checkpoint_target BEFORE INSERT ON checkpoints
     WHEN NOT EXISTS (SELECT 1 FROM messages WHERE project_id = NEW.project_id
@@ -257,12 +280,30 @@ export function openStore(dbPath) {
     INSERT OR IGNORE INTO cursor_key VALUES (1, randomblob(32));
   `);
 
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const columns = new Set(db.prepare('PRAGMA table_info(topics)').all().map(c => c.name));
+    for (const name of ['archive_issue_url', 'github_pr_url', 'development_branch', 'archive_destination', 'archive_instance_id']) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE topics ADD COLUMN ${name} TEXT`);
+    }
+    db.exec('UPDATE topics SET archive_instance_id=lower(hex(randomblob(16))) WHERE archive_instance_id IS NULL');
+    db.exec(`CREATE TABLE IF NOT EXISTS archive_settings (id INTEGER PRIMARY KEY CHECK(id=1), github_repo TEXT);
+      INSERT OR IGNORE INTO archive_settings(id,github_repo) VALUES(1,NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_archive_issue ON topics(archive_issue_url) WHERE archive_issue_url IS NOT NULL;`);
+    db.exec('COMMIT');
+  } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+
+  const oauth = openOAuthStore(db);
+
   // A cursor proves contiguous delivery, never human comprehension or authorization.
   // It survives server restarts without per-client read state.
   const key = db.prepare('SELECT value FROM cursor_key WHERE id=1').get().value;
   function cursor(pid, tid, checkpoint, position) {
+    const payload = [pid, tid, checkpoint?.id ?? 0, position];
+    const reset = db.prepare('SELECT generation FROM topic_resets WHERE project_id=? AND topic_id=?').get(pid, tid);
+    if (reset) payload.push(reset.generation);
     const tag = createHmac('sha256', key)
-      .update(JSON.stringify([pid, tid, checkpoint?.id ?? 0, position])).digest('base64url').slice(0, 22);
+      .update(JSON.stringify(payload)).digest('base64url').slice(0, 22);
     return position + '.' + tag;
   }
 
@@ -353,9 +394,12 @@ export function openStore(dbPath) {
     if (github_repo !== undefined) {
       sets.push('github_repo = ?');
       const repo = validateGithubRepo(github_repo);
-      if (repo?.toLowerCase() !== getProject(projectId).github_repo?.toLowerCase() &&
-          db.prepare('SELECT 1 FROM topics WHERE project_id=? AND github_issue_url IS NOT NULL').get(projectId)) {
-        throw new AgoraError('CONFLICT', 'Project already has bound issues. Keep the repository or create a new project.', 409);
+      if (repo?.toLowerCase() !== getProject(projectId).github_repo?.toLowerCase()) {
+        const conflicts = db.prepare('SELECT id, github_issue_url, github_pr_url FROM topics WHERE project_id=? AND (github_issue_url IS NOT NULL OR github_pr_url IS NOT NULL) ORDER BY id').all(projectId);
+        if (conflicts.length) {
+          const targets = conflicts.map(t => `${projectId}/${t.id}: ${[t.github_issue_url, t.github_pr_url].filter(Boolean).join(', ')}`).join('; ');
+          throw new AgoraError('CONFLICT', `Project already has bound issues (${targets}). Keep the repository or unbind these topics first.`, 409);
+        }
       }
       args.push(repo);
     }
@@ -410,7 +454,8 @@ export function openStore(dbPath) {
     }
     const rows = db
       .prepare(
-        `SELECT t.project_id, t.id, t.title, t.github_issue_url, t.status, t.created_at, t.updated_at,
+        `SELECT t.project_id, t.id, t.title, t.github_issue_url, t.archive_issue_url, t.github_pr_url,
+                t.development_branch, t.archive_destination, t.status, t.created_at, t.updated_at,
                 (SELECT c.id FROM checkpoints c
                  WHERE c.project_id = t.project_id AND c.topic_id = t.id
                  ORDER BY c.id DESC LIMIT 1) AS latest_checkpoint_id,
@@ -434,7 +479,7 @@ export function openStore(dbPath) {
     return rows;
   }
 
-  function createTopic({ project_id, id, title, context = '', github_issue_url = null }) {
+  function createTopic({ project_id, id, title, context = '', github_issue_url = null, ...archiveFields }) {
     const project = getProject(project_id);
     writable(project);
     validateSlug(id, 'id');
@@ -453,15 +498,17 @@ export function openStore(dbPath) {
     }
     const ts = nowMs();
     db.prepare(
-      `INSERT INTO topics (project_id, id, title, context, github_issue_url, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
-    ).run(project_id, id, cleanTitle, context, issueUrl ?? null, ts, ts);
+      `INSERT INTO topics (project_id, id, title, context, github_issue_url, archive_instance_id, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+    ).run(project_id, id, cleanTitle, context, issueUrl ?? null, randomBytes(16).toString('hex'), ts, ts);
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run(ts, project_id);
+    if (Object.values(archiveFields).some(value => value !== undefined)) updateTopic(project_id, id, archiveFields);
     return getTopic(project_id, id);
   }
 
-  function updateTopic(projectId, topicId, { title, context, github_issue_url, status } = {}) {
-    getTopic(projectId, topicId);
+  function updateTopic(projectId, topicId, { title, context, github_issue_url, status,
+    archive_issue_url, github_pr_url, development_branch, archive_destination } = {}) {
+    const topic = getTopic(projectId, topicId), project = getProject(projectId);
     const sets = [];
     const args = [];
     if (title !== undefined) {
@@ -474,14 +521,55 @@ export function openStore(dbPath) {
     }
     if (github_issue_url !== undefined) {
       sets.push('github_issue_url = ?');
-      const project = getProject(projectId);
       const issue = githubIssue(github_issue_url, project, true);
-      if (getLatestCheckpoint(projectId, topicId) &&
-          issue !== githubIssue(getTopic(projectId, topicId).github_issue_url, project, true)) {
+      const currentIssue = githubIssue(topic.github_issue_url, project, true);
+      if (currentIssue && issue !== currentIssue && db.prepare(`SELECT 1 FROM checkpoints
+        WHERE project_id=? AND topic_id=? AND (github_url=? OR instr(github_url,? || '#')=1) LIMIT 1`)
+        .get(projectId, topicId, currentIssue, currentIssue)) {
         throw new AgoraError('CONFLICT', 'Keep the archived issue or create a new topic.', 409);
       }
       args.push(issue);
     }
+    const archive = {};
+    const nextArchiveValue = key => Object.hasOwn(archive, key) ? archive[key] : topic[key];
+    if (development_branch !== undefined) {
+      const branch = normalizeOptionalString(development_branch);
+      archive.development_branch = branch === null ? null : validateNonEmptyString(branch, 'development_branch', 200);
+      if (archive.development_branch !== topic.development_branch && github_pr_url === undefined) archive.github_pr_url = null;
+    }
+    if (github_pr_url !== undefined) {
+      const value = normalizeOptionalString(github_pr_url);
+      if (value !== null && !project.github_repo) throw new AgoraError('GITHUB_URL_MISMATCH', 'Bind the source repository before its PR.');
+      archive.github_pr_url = value === null ? null : githubTarget(value, { repository: project.github_repo, kind: 'pull_request', binding: true }).base;
+      if (archive.github_pr_url && !nextArchiveValue('development_branch')) throw new AgoraError('INVALID_INPUT', 'Bind development_branch after verifying the current PR head.');
+    }
+    if (((archive.github_pr_url !== undefined && archive.github_pr_url !== topic.github_pr_url) ||
+         (development_branch !== undefined && nextArchiveValue('development_branch') !== topic.development_branch)) &&
+        topic.archive_destination === 'pull_request' && archive_destination === undefined) archive.archive_destination = null;
+    if (archive_issue_url !== undefined) {
+      const value = normalizeOptionalString(archive_issue_url);
+      const issue = value === null ? null : githubTarget(value, { kind: 'private_issue', binding: true });
+      if (issue?.base !== topic.archive_issue_url && topic.archive_issue_url && db.prepare(`SELECT 1 FROM checkpoints
+        WHERE project_id=? AND topic_id=? AND (github_url=? OR instr(github_url,? || '#')=1) LIMIT 1`)
+        .get(projectId, topicId, topic.archive_issue_url, topic.archive_issue_url)) {
+        throw new AgoraError('CONFLICT', 'Keep the established archive Issue; historical URLs are not migrated automatically.', 409);
+      }
+      if (issue && issue.base !== topic.archive_issue_url && issue.repository !== getArchiveRepository()?.toLowerCase()) {
+        throw new AgoraError('GITHUB_URL_MISMATCH', 'Archive Issue must belong to the configured private archive repository.');
+      }
+      if (issue) {
+        const conflict = db.prepare('SELECT project_id,id FROM topics WHERE archive_issue_url=? AND NOT(project_id=? AND id=?)').get(issue.base, projectId, topicId);
+        if (conflict) throw new AgoraError('CONFLICT', `Archive Issue is already bound to ${conflict.project_id}/${conflict.id}.`, 409);
+      }
+      archive.archive_issue_url = issue?.base ?? null;
+    }
+    if (archive_destination !== undefined) {
+      if (archive_destination !== null && !['private_issue', 'pull_request'].includes(archive_destination)) throw new AgoraError('INVALID_INPUT', 'archive_destination must be private_issue, pull_request or null.');
+      if (archive_destination === 'pull_request' && !nextArchiveValue('github_pr_url')) throw new AgoraError('ARCHIVE_TARGET_UNBOUND', 'Bind the current PR before choosing PR comments.');
+      if (archive_destination === 'private_issue' && !nextArchiveValue('archive_issue_url') && !getArchiveRepository()) throw new AgoraError('ARCHIVE_NOT_CONFIGURED', 'Configure a private archive repository first.');
+      archive.archive_destination = archive_destination;
+    }
+    for (const [key, value] of Object.entries(archive)) { sets.push(key + ' = ?'); args.push(value); }
     if (status !== undefined) {
       if (status !== 'open' && status !== 'closed') {
         throw new AgoraError('INVALID_INPUT', 'status must be "open" or "closed".', 400);
@@ -500,12 +588,74 @@ export function openStore(dbPath) {
     return getTopic(projectId, topicId);
   }
 
+  function getArchiveRepository() { return db.prepare('SELECT github_repo FROM archive_settings WHERE id=1').get().github_repo; }
+
+  function configureArchive({ github_repo }) {
+    if (github_repo === undefined) throw new AgoraError('INVALID_INPUT', 'Specify github_repo or null.');
+    const repo = validateGithubRepo(github_repo)?.toLowerCase() ?? null;
+    db.prepare('UPDATE archive_settings SET github_repo=? WHERE id=1').run(repo);
+    return { github_repo: repo, verification_required: true };
+  }
+
+  function archiveContext({ project_id, topic_id }) {
+    const project = getProject(project_id), topic = getTopic(project_id, topic_id);
+    const canWrite = project.status === 'active' && topic.status === 'open';
+    const repository = topic.archive_issue_url ? githubTarget(topic.archive_issue_url).repository : getArchiveRepository();
+    const destination = topic.archive_destination ?? (topic.github_pr_url ? null : 'private_issue');
+    let status, target;
+    if (!destination) status = 'needs_choice';
+    else if (destination === 'pull_request') { target = topic.github_pr_url; status = target ? 'ready' : 'needs_pr'; }
+    else { target = topic.archive_issue_url; status = target ? 'ready' : repository ? 'needs_issue' : 'needs_configuration'; }
+    if (!canWrite) status = 'read_only';
+    const scope = `project=${project_id} topic=${topic_id} source=${project.github_repo?.toLowerCase() ?? 'none'}`;
+    const marker = `<!-- agora-archive:v2 ${scope} instance=${topic.archive_instance_id} -->`;
+    return {
+      project_id, topic_id, project_status: project.status, topic_status: topic.status, writable: canWrite,
+      source_repository: project.github_repo, source_issue_url: topic.github_issue_url,
+      development_branch: topic.development_branch, github_pr_url: topic.github_pr_url,
+      private_archive_repository: repository, archive_issue_url: topic.archive_issue_url,
+      destination, selection: topic.archive_destination ? 'saved' : destination ? 'default' : 'required',
+      status, target_url: target ?? null, fallback_allowed: false, verification_required: true,
+      suggest_draft_pr: canWrite && !!project.github_repo && !!topic.development_branch && !topic.github_pr_url && !topic.archive_destination,
+      lookup_marker: marker, history_lookup_marker: `<!-- agora-archive:v1 ${scope} -->`,
+      suggested_issue_title: Array.from(`[${project.github_repo ?? project_id}] ${project.name} / ${topic.title}`).slice(0, 240).join(''),
+      latest_archive_url: getLatestCheckpoint(project_id, topic_id)?.github_url ?? null,
+    };
+  }
+
   function deleteTopic(projectId, topicId) {
     getTopic(projectId, topicId);
     const result = db
       .prepare('DELETE FROM topics WHERE project_id = ? AND id = ?')
       .run(projectId, topicId);
     return { deleted: result.changes > 0, project_id: projectId, topic_id: topicId };
+  }
+
+  function clearData(projectId, topicId, dryRun = false) {
+    if (projectId !== undefined) getProject(projectId);
+    if (topicId !== undefined) getTopic(projectId, topicId);
+    const where = topicId !== undefined ? ' WHERE project_id=? AND topic_id=?'
+      : projectId !== undefined ? ' WHERE project_id=?' : '';
+    const args = topicId !== undefined ? [projectId, topicId] : projectId !== undefined ? [projectId] : [];
+    const topics = projectId === undefined ? db.prepare('SELECT project_id,id FROM topics').all()
+      : topicId === undefined ? db.prepare('SELECT project_id,id FROM topics WHERE project_id=?').all(projectId)
+      : [{ project_id: projectId, id: topicId }];
+    const result = describeCleanup(db, dbPath, projectId, topicId, dryRun);
+    if (!dryRun) {
+      if (projectId === undefined) db.exec('DELETE FROM projects');
+      else {
+        for (const topic of topics) {
+          const max = db.prepare('SELECT coalesce(max(id),0) AS n FROM messages WHERE project_id=? AND topic_id=?')
+            .get(topic.project_id, topic.id).n;
+          db.prepare(`INSERT INTO topic_resets(project_id,topic_id,generation,through_id) VALUES(?,?,1,?)
+            ON CONFLICT(project_id,topic_id) DO UPDATE SET generation=generation+1, through_id=max(through_id,excluded.through_id)`)
+            .run(topic.project_id, topic.id, max);
+        }
+        db.prepare('DELETE FROM checkpoints' + where).run(...args);
+        db.prepare('DELETE FROM messages' + where).run(...args);
+      }
+    }
+    return result;
   }
 
   function getLatestCheckpoint(projectId, topicId) {
@@ -643,6 +793,10 @@ export function openStore(dbPath) {
   function requireMessage(pid, tid, id) {
     if (!Number.isSafeInteger(id) || id <= 0 ||
         !db.prepare('SELECT 1 FROM messages WHERE project_id=? AND topic_id=? AND id=?').get(pid, tid, id)) {
+      const reset = db.prepare('SELECT through_id FROM topic_resets WHERE project_id=? AND topic_id=?').get(pid, tid);
+      if (Number.isSafeInteger(id) && id > 0 && reset && id <= reset.through_id) {
+        throw new AgoraError('READ_POSITION_RESET', 'This topic was cleared. Restart agora_catch_up without cursors or reopen the topic.', 409);
+      }
       throw new AgoraError('INVALID_POSITION', 'Position must belong to this project and topic.');
     }
   }
@@ -668,7 +822,7 @@ export function openStore(dbPath) {
       offset = partial ? Number(label.slice(1)) : 0;
       after = partial ? start : Number(label);
       if (after < start || coverage !== cursor(pid, tid, latest, partial ? label : after)) {
-        throw new AgoraError('STALE_CURSOR', 'Checkpoint changed or invalid cursor. Restart catch-up.', 409);
+        throw new AgoraError('STALE_CURSOR', 'Checkpoint changed, topic cleared or invalid cursor. Restart catch-up without cursors.', 409);
       }
     }
     const position = before ?? after ?? start;
@@ -766,10 +920,7 @@ export function openStore(dbPath) {
       );
     }
 
-    const validUrl = githubIssue(github_url, project);
-    if (topic.github_issue_url && githubIssue(topic.github_issue_url, project, true) !== validUrl.split('#')[0]) {
-      throw new AgoraError('GITHUB_URL_MISMATCH', 'URL must match the bound topic issue.');
-    }
+    const parsed = githubTarget(github_url), validUrl = parsed.url;
     const latest = getLatestCheckpoint(project_id, topic_id);
     const previous = db.prepare(`SELECT * FROM checkpoints WHERE project_id=? AND topic_id=? AND github_url=?
       AND covered_through_message_id=? AND summary_md=? ORDER BY id DESC LIMIT 1`)
@@ -781,6 +932,15 @@ export function openStore(dbPath) {
       return { ...formatCheckpointReceipt(previous), deduplicated: true, ...resume };
     }
     writable(project, topic);
+    const target = archiveContext({ project_id, topic_id });
+    if (target.status === 'needs_choice') throw new AgoraError('ARCHIVE_CHOICE_REQUIRED', 'Ask the host to choose the current PR or private Issue, then save archive_destination.', 409);
+    if (target.status === 'needs_configuration') throw new AgoraError('ARCHIVE_NOT_CONFIGURED', 'Configure a private archive repository; no public fallback is allowed.', 409);
+    if (target.status === 'needs_pr') throw new AgoraError('ARCHIVE_TARGET_UNBOUND', 'Bind the verified current PR; do not create one without user authorization.', 409);
+    if (parsed.kind !== target.destination || (target.target_url && parsed.base !== target.target_url) ||
+        (target.destination === 'private_issue' && parsed.repository !== target.private_archive_repository?.toLowerCase()) ||
+        (target.destination === 'pull_request' && !parsed.comment)) {
+      throw new AgoraError('GITHUB_URL_MISMATCH', 'URL must match the selected archive Issue or an ordinary Conversation Comment on the bound PR.');
+    }
     if (latest && covered_through_message_id < latest.covered_through_message_id) {
       throw new AgoraError(
         'CHECKPOINT_REGRESSION',
@@ -792,7 +952,7 @@ export function openStore(dbPath) {
     if (coverage !== cursor(project_id, topic_id, latest, covered_through_message_id)) {
       throw new AgoraError('INCOMPLETE_READ', 'Use coverage from consecutive full catch-up pages through this ID. Re-read if the checkpoint changed.', 409);
     }
-    if (!topic.github_issue_url) updateTopic(project_id, topic_id, { github_issue_url: validUrl.split('#')[0] });
+    if (target.destination === 'private_issue' && !topic.archive_issue_url) updateTopic(project_id, topic_id, { archive_issue_url: parsed.base });
     const ts = nowMs();
     const res = db
       .prepare(
@@ -819,6 +979,7 @@ export function openStore(dbPath) {
     after_message_id,
     before_message_id,
     limit,
+    include_checkpoints = false,
   }) {
     const project = getProject(project_id);
     const topic = getTopic(project_id, topic_id);
@@ -828,6 +989,9 @@ export function openStore(dbPath) {
 
     if (mode !== 'single' && message_id !== undefined) {
       throw new AgoraError('INVALID_INPUT', 'Use single mode for a message ID.');
+    }
+    if (typeof include_checkpoints !== 'boolean' || (include_checkpoints && mode === 'single')) {
+      throw new AgoraError('INVALID_INPUT', 'include_checkpoints must be boolean and is only available for full/range exports.');
     }
     if (mode !== 'range' && (after_message_id !== undefined || before_message_id !== undefined)) {
       throw new AgoraError('INVALID_INPUT', 'Use range mode for boundaries.');
@@ -889,6 +1053,17 @@ export function openStore(dbPath) {
     const parts = [`# ${project.name} / ${topic.title} (${project_id}/${topic_id})`];
     if (topic.github_issue_url) parts.push(`GitHub: ${topic.github_issue_url}`);
     parts.push('');
+    const minutes = new Map();
+    if (include_checkpoints && rows.length) {
+      const checkpoints = db.prepare(`SELECT * FROM checkpoints WHERE project_id=? AND topic_id=?
+        AND covered_through_message_id >= ? AND covered_through_message_id <= ?
+        ORDER BY covered_through_message_id, id`).all(project_id, topic_id, rows[0].id, rows.at(-1).id);
+      for (const checkpoint of checkpoints) {
+        const list = minutes.get(checkpoint.covered_through_message_id) || [];
+        list.push(checkpoint);
+        minutes.set(checkpoint.covered_through_message_id, list);
+      }
+    }
     for (const row of rows) {
       const replies = parseReplyToIds(row.reply_to_ids);
       const replyText = replies.length > 0 ? ` | reply_to: ${replies.map((id) => `#${id}`).join(', ')}` : '';
@@ -897,6 +1072,10 @@ export function openStore(dbPath) {
       parts.push('');
       parts.push(row.body_md);
       parts.push('');
+      for (const checkpoint of minutes.get(row.id) || []) {
+        parts.push(`## 会议纪要 #${checkpoint.id} | 覆盖至 #${row.id} | ${new Date(checkpoint.created_at).toISOString()}`);
+        parts.push('', `记录人：${checkpoint.recorded_by}`, `GitHub: ${checkpoint.github_url}`, '', checkpoint.summary_md, '');
+      }
     }
     return {
       project_id,
@@ -911,6 +1090,10 @@ export function openStore(dbPath) {
   return {
     db,
     dbPath,
+    oauth,
+    getArchiveRepository,
+    configureArchive: atomic(configureArchive),
+    archiveContext: atomic(archiveContext, false),
     close: () => db.close(),
     listProjects,
     getProject,
@@ -922,6 +1105,9 @@ export function openStore(dbPath) {
     createTopic: atomic(createTopic),
     updateTopic: atomic(updateTopic),
     deleteTopic: atomic(deleteTopic),
+    clearTopic: atomic((pid, tid, dryRun = false) => clearData(pid, tid, dryRun)),
+    clearProject: atomic((pid, dryRun = false) => clearData(pid, undefined, dryRun)),
+    deleteAllProjects: atomic((dryRun = false) => clearData(undefined, undefined, dryRun)),
     getLatestCheckpoint,
     postMessage: atomic(postMessage),
     getMessagesByIds: atomic(getMessagesByIds, false),
