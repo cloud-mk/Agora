@@ -95,7 +95,7 @@ const tools = Object.entries(actions).map(([key, { description, schema, write }]
 });
 
 export async function handleMcp(store, req, res, payload) {
-  const server = new Server({ name: 'agora', version: '1.1.1' }, {
+  const server = new Server({ name: 'agora', version: '1.2.0' }, {
     capabilities: { tools: {}, resources: {} }, instructions: INITIALIZE_INSTRUCTIONS,
   });
   const uri = 'agora://guide/full';

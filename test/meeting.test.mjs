@@ -69,6 +69,7 @@ test('two SDK clients, private read, explicit reply, no unsolicited post, HTTP p
     assert.match(guide.contents[0].text, /writable=true/);
     assert.match(guide.contents[0].text, /state=all/);
     assert.match(guide.contents[0].text, /never blindly take the last comment/);
+    assert.match(guide.contents[0].text, /ordinary comments for the current lookup_marker/);
     assert.match(tools.find(x => x.name === 'agora_catch_up').description, /before_message_id/);
     return async (op, args) => {
       const r = await c.callTool({ name: 'agora_' + op, arguments: args });
